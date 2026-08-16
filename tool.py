@@ -24,7 +24,7 @@ class ToolResult:
     the loop can use without confusing it with the text sent to the model:
 
     - `content`:   the text the model (LLM) will read. It is the ONLY thing
-                   sent to Qwen as the tool's response.
+                   sent to the model as the tool's response.
     - `details`:   additional metadata (e.g. the query used, the number of
                    results). They serve logging/debugging, and are NOT sent
                    to the model.
@@ -48,7 +48,7 @@ class Tool:
     - `parameters`:  the EXPLICIT JSON schema of the arguments. By writing it
                      by hand we control exactly which arguments the tool
                      accepts, which are mandatory and the description of each:
-                     we don't let Ollama infer it from the type hints.
+                     we don't let the harness infer it from the type hints.
     - `func`:        the Python function that does the real work.
     - `requires_confirmation`: if True, the loop should ask the user for
                      confirmation before running (not used by the loop yet,
@@ -61,10 +61,10 @@ class Tool:
     func: Callable
     requires_confirmation: bool = False
 
-    def to_ollama_schema(self) -> dict:
-        """Convert the Tool into the format the Ollama client expects.
+    def to_schema(self) -> dict:
+        """Convert the Tool into the JSON schema the DeepSeek API expects.
 
-        Ollama (like the OpenAI API) wants a dict with this shape:
+        DeepSeek (like OpenAI) wants a dict with this shape:
 
             {
                 "type": "function",

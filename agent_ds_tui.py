@@ -26,6 +26,7 @@ Features (full parity with agent_ds.py):
 import os
 import json
 import difflib
+import re
 import threading
 from pathlib import Path
 from time import monotonic
@@ -40,7 +41,7 @@ from textual.app import App, ComposeResult
 from textual.widgets import Header, Footer, Input, Static, OptionList, RichLog
 from textual.widgets.option_list import Option
 from textual.screen import ModalScreen
-from textual.containers import VerticalScroll
+from textual.containers import Vertical, VerticalScroll
 
 # Same tools as agent_ds.py.
 from tools import (
@@ -49,10 +50,15 @@ from tools import (
     read_file,
     load_skill,
     list_files,
+    grep,
+    find_files,
     edit_file,
+    write_file,
     copy_file,
     run_shell,
     execute_shell,
+    save_note,
+    read_notes,
     EditProposal,
     ShellProposal,
 )
@@ -84,13 +90,28 @@ _TYPE_MAP = {
 }
 
 
+def _json_schema_type(annotation) -> str:
+    """Map a Python type hint to its JSON schema "type" name.
+
+    Handles Optional hints like `int | None`: the None side only means "no
+    value passed" (the parameter has a default), so we unwrap to the real
+    type. Without this, `read_file(..., start_line: int | None)` would be
+    advertised to the model as "string" instead of "integer".
+    """
+    origin = getattr(annotation, "__origin__", None)
+    if origin is not None:  # e.g. `int | None` -> types.UnionType
+        non_none = [a for a in annotation.__args__ if a is not type(None)]
+        if len(non_none) == 1:
+            annotation = non_none[0]
+    return _TYPE_MAP.get(annotation, "string")
+
+
 def _function_to_schema(fn) -> dict:
     """Build a DeepSeek/OpenAI tool schema from a plain Python function.
 
-    DeepSeek (like OpenAI) does NOT introspect Python functions the way the
-    Ollama client does: it wants an EXPLICIT JSON schema for every tool. Here we
-    build that schema from signature + docstring + type hints — the same
-    information Ollama would read on its own.
+    DeepSeek (like OpenAI) does NOT introspect Python functions: it wants an
+    EXPLICIT JSON schema for every tool. Here we build that schema from
+    signature + docstring + type hints.
 
     - name + docstring       -> "name" + "description"
     - annotated params       -> "properties" (JSON schema)
@@ -108,7 +129,7 @@ def _function_to_schema(fn) -> dict:
         # param.annotation is the type hint (e.g. `str`, `float`); if missing we
         # fall back to "string" so the schema always stays valid.
         properties[param_name] = {
-            "type": _TYPE_MAP.get(param.annotation, "string"),
+            "type": _json_schema_type(param.annotation),
             "description": "",
         }
         # Parameters without a default are required: we list them explicitly.
@@ -128,25 +149,6 @@ def _function_to_schema(fn) -> dict:
         },
     }
 
-
-# The Python functions the model is allowed to use, converted to schemas.
-_FUNCTIONS = [
-    get_current_time,
-    read_file,
-    load_skill,
-    list_files,
-    edit_file,
-    copy_file,
-    run_shell,
-    calculate,
-]
-
-TOOLS = [_function_to_schema(fn) for fn in _FUNCTIONS]
-TOOLS.append(search_tool.to_ollama_schema())
-
-# name -> function lookup, used to run the requested tool without eval/exec.
-available_functions = {fn.__name__: fn for fn in _FUNCTIONS}
-available_functions[search_tool.name] = search_tool.func
 
 # Commands available when typing "/". Each entry is a (command, description)
 # pair: the description is shown next to the command in the dropdown.
@@ -184,9 +186,6 @@ def _available_tools(tools_schemas: list) -> str:
     return "\n".join(lines)
 
 
-prompt_tools = _available_tools(TOOLS)
-
-
 # ---------------------------------------------------------------------------
 # MULTI-AGENT CYCLE: chat (default) / planner -> editor -> reviewer (code mode)
 # ---------------------------------------------------------------------------
@@ -199,8 +198,8 @@ prompt_tools = _available_tools(TOOLS)
 #   1. planner  analyzes the request. If NO code change is needed it answers
 #               directly and ends with the marker NO_CHANGES_NEEDED (we stop).
 #               Otherwise it produces a step-by-step plan.
-#   2. editor   implements the plan (edit_file/copy_file/run_shell, each still
-#               confirmed by the user via modal).
+#   2. editor   implements the plan (edit_file/write_file/copy_file/run_shell,
+#               each still confirmed by the user via modal).
 #   3. reviewer checks the changes against the plan and runs the tests. It ends
 #               with APPROVED or REVISIONS_NEEDED. If revisions are needed the
 #               feedback goes back to the editor (max 2 revision rounds).
@@ -215,7 +214,8 @@ AGENT_ROLES = {
         "label": None,
         "color": None,
         "tools": [calculate, get_current_time, read_file, load_skill, list_files,
-                  edit_file, copy_file, run_shell, search_tool],
+                  grep, find_files, edit_file, write_file, copy_file, run_shell,
+                  save_note, read_notes, search_tool],
         "prompt": (
             "You are an expert coding assistant operating a coding agent harness. "
             "You help users by reading files, executing commands, editing code, and writing new files.\n\n"
@@ -224,7 +224,10 @@ AGENT_ROLES = {
             "- Be concise in your responses\n"
             "- Show file paths clearly when working with files\n\n"
             "Use the edit_file tool to modify files; the user will always confirm before changes are applied. "
+            "Use the write_file tool to create NEW files (it refuses existing files). "
             "Use the run_shell tool to run shell commands (e.g. pytest to run the tests); the user will always confirm before the command is executed. "
+            "The save_note and read_notes tools manage a local notes file (notes.txt): save_note writes "
+            "immediately without confirmation, read_notes returns all saved notes. "
             "To modify a file outside the workspace, first copy_file it into the workspace, then edit_file the copy. "
             "Relative paths are resolved from the working directory. "
             "NEVER invent file content. If you need to modify a file you have not read yet, first call read_file to get its current content. "
@@ -234,7 +237,7 @@ AGENT_ROLES = {
     "planner": {
         "label": "Planner",
         "color": "magenta",
-        "tools": [read_file, list_files, load_skill, calculate, search_tool],
+        "tools": [read_file, list_files, grep, find_files, load_skill, calculate, search_tool],
         "prompt": (
             "You are the PLANNER of a coding agent. Your job is to analyze the "
             "user's request.\n\n"
@@ -253,14 +256,15 @@ AGENT_ROLES = {
     "editor": {
         "label": "Editor",
         "color": "cyan",
-        "tools": [read_file, list_files, load_skill, edit_file, copy_file, run_shell, calculate],
+        "tools": [read_file, list_files, grep, find_files, load_skill, edit_file, write_file, copy_file, run_shell, calculate],
         "prompt": (
             "You are the EDITOR of a coding agent. Your job is to implement the "
             "plan given by the planner.\n\n"
             "{tools}\n\n"
             "Rules:\n"
             "- Read the files before editing them. NEVER invent file content.\n"
-            "- Use edit_file to propose changes (the user confirms each one) and "
+            "- Use edit_file to propose changes (the user confirms each one), "
+            "write_file to create NEW files, and "
             "copy_file to bring files into the sandbox if needed.\n"
             "- Use run_shell only when needed (e.g. to run tests or builds); the "
             "user confirms every command.\n"
@@ -272,7 +276,7 @@ AGENT_ROLES = {
     "reviewer": {
         "label": "Reviewer",
         "color": "yellow",
-        "tools": [read_file, list_files, calculate, run_shell],
+        "tools": [read_file, list_files, grep, find_files, calculate, run_shell],
         "prompt": (
             "You are the REVIEWER of a coding agent. Your job is to verify that "
             "the editor's changes match the plan and are correct.\n\n"
@@ -304,14 +308,14 @@ def _role_schemas(tool_items: list) -> list:
     """Build the OpenAI schema list for a role's tool list.
 
     The list can mix plain Python functions (converted via _function_to_schema)
-    and Tool objects like search_tool (converted via to_ollama_schema).
+    and Tool objects like search_tool (converted via to_schema).
     """
     schemas = []
     for item in tool_items:
         if callable(item):
             schemas.append(_function_to_schema(item))
         else:
-            schemas.append(item.to_ollama_schema())
+            schemas.append(item.to_schema())
     return schemas
 
 
@@ -457,6 +461,10 @@ def _chat(messages: list, tools: list, on_content=None, on_reasoning=None) -> di
     # NOTE: finish_reason is NOT stored inside the message dict, because that
     # dict is appended to the history and re-sent to the API on later turns —
     # extra fields there could be rejected. The caller reads it from here only.
+    # For the same reason, reasoning_content is stripped below: it's only
+    # needed for live display (the on_reasoning callback already rendered it),
+    # and DeepSeek's docs recommend NOT sending it back in history (at
+    # reasoning=max one chain-of-thought can be tens of thousands of tokens).
     message = {
         "role": "assistant",
         "content": "".join(content_parts),
@@ -466,11 +474,31 @@ def _chat(messages: list, tools: list, on_content=None, on_reasoning=None) -> di
         # Restore the original order (by sorting on index).
         message["tool_calls"] = [tool_calls[i] for i in sorted(tool_calls)]
 
+    # Strip the chain-of-thought before the message can reach history: it's
+    # only needed for live display (the on_reasoning callback already rendered
+    # it), and DeepSeek's docs recommend NOT sending reasoning_content back in
+    # history (at reasoning=max one chain-of-thought can be tens of thousands
+    # of tokens).
+    message.pop("reasoning_content", None)
+
     return message, finish_reason
 
 
-def _render_diff(proposal: EditProposal) -> str:
+# Matches a unified-diff hunk header like "@@ -12,6 +12,7 @@":
+# the two numbers are the OLD-file line number and the NEW-file line number
+# where this hunk starts. We track them as we walk the diff so every +/- line
+# can be annotated with its real file line number.
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def _render_diff(proposal: EditProposal) -> tuple[str, int, int]:
     """Render a proposal's unified diff as Rich-markup colored text for the modal.
+
+    Returns (colored_text, added_lines, removed_lines):
+    - colored_text: the diff with each added/removed line prefixed by its
+      file line number (e.g. " 12 +print(x)"), colored as before: cyan
+      headers, green additions, red removals.
+    - added/removed counts, used by the modal's stats line.
 
     NB: we do NOT use ANSI codes here. Textual's Static widgets render with
     markup=True, so we use Rich tags ([green], [red], [cyan]) and, crucially,
@@ -486,55 +514,132 @@ def _render_diff(proposal: EditProposal) -> str:
     ))
 
     colored = []
+    added = removed = 0
+    old_no = new_no = None  # current line numbers in the old/new file
     for line in diff_lines:
         # escape() makes any literal [ ] in the file text harmless.
         escaped = escape(line)
-        # File headers (--- / +++) and hunk headers (@@): cyan.
+        # File headers (--- / +++) and hunk headers (@@): cyan. A hunk header
+        # also resets old_no/new_no to the numbers where the hunk starts.
         if line.startswith("+++") or line.startswith("---") or line.startswith("@@"):
+            m = _HUNK_RE.match(line)
+            if m:
+                old_no, new_no = int(m.group(1)), int(m.group(2))
             colored.append(f"[cyan]{escaped}[/cyan]")
-        elif line.startswith("+"):
-            # Line added in the new version: green.
-            colored.append(f"[green]{escaped}[/green]")
         elif line.startswith("-"):
-            # Line removed from the old version: red.
-            colored.append(f"[red]{escaped}[/red]")
+            # Line removed in the new version: red, with its old-file number.
+            num = f"{old_no:>4}" if old_no is not None else "    "
+            if old_no is not None:
+                old_no += 1
+            removed += 1
+            colored.append(f"[red]{num} -{escape(line[1:])}[/red]")
+        elif line.startswith("+"):
+            # Line added in the new version: green, with its new-file number.
+            num = f"{new_no:>4}" if new_no is not None else "    "
+            if new_no is not None:
+                new_no += 1
+            added += 1
+            colored.append(f"[green]{num} +{escape(line[1:])}[/green]")
         else:
-            # Unchanged context lines: no color.
-            colored.append(escaped)
-    return "".join(colored)
+            # Unchanged context lines: no color, no number (just spacing).
+            # Context lines still occupy a position in BOTH files, so both
+            # counters advance (otherwise the numbers would drift).
+            if old_no is not None:
+                old_no += 1
+            if new_no is not None:
+                new_no += 1
+            colored.append(f"     {escaped}")
+    return "".join(colored), added, removed
+
+
+def _build_editor_input(plan: str, user_request: str | None = None) -> str:
+    """Build the editor's first input from a plan (and the original request).
+
+    The user's message comes FIRST (when present) so the editor sees the
+    original instruction before the plan it must follow; an empty request is
+    omitted. Used by _execute_plan for the first editor round (a saved plan
+    executed via /code on has no user request and gets plan-only input).
+    """
+    if user_request:
+        return f"User request:\n{user_request}\n\nPlan:\n{plan}"
+    return f"Plan:\n{plan}"
 
 
 class ConfirmModal(ModalScreen):
-    """Modal that shows a colored diff and waits for a y/n answer."""
+    """Modal that shows a colored diff and waits for an explicit y/n answer.
 
-    def __init__(self, proposal: EditProposal, on_answer):
+    Improvement over the old version: the modal is now a framed, centered box
+    with a badge + stats line (line counts, bytes, new-file detection), the
+    diff shows real line numbers, and ONLY y/n/esc answer the modal — every
+    other key is ignored (with a bell). The old "any key = no" behavior made
+    accidental keystrokes silently cancel the model's proposed change.
+    """
+
+    def __init__(self, proposal: EditProposal, action: str, on_answer):
         super().__init__()
         self.proposal = proposal
+        self.action = action  # "edit_file" or "copy_file" (for the badge)
         self.on_answer = on_answer
 
+    def _badge_and_stats(self, added: int, removed: int) -> tuple[str, str]:
+        """Build the badge (EDIT / COPY / NEW FILE) and the stats line.
+
+        Returns (badge_markup, stats_markup); both are Safe to embed in Rich
+        markup (numbers and sizes only, no user content).
+        """
+        new_bytes = len(self.proposal.new_content.encode("utf-8"))
+        if self.action == "copy_file":
+            # copy_file proposals always carry old_content == "" (see tools.py):
+            # the distinction is the tool name, which we receive as `action`.
+            badge = "[b cyan]COPY[/b cyan]"
+            stats = f"{new_bytes} bytes to copy into the sandbox"
+        elif not self.proposal.old_content.strip():
+            badge = "[b green]NEW FILE[/b green]"
+            stats = f"new file  •  {len(self.proposal.new_content.splitlines())} lines  •  {new_bytes} bytes"
+        else:
+            badge = "[b cyan]EDIT[/b cyan]"
+            old_bytes = len(self.proposal.old_content.encode("utf-8"))
+            stats = (
+                f"[green]+{added}[/green] [red]-{removed}[/red]  •  "
+                f"{old_bytes} B -> {new_bytes} B"
+            )
+        return badge, stats
+
     def compose(self) -> ComposeResult:
-        with VerticalScroll():
-            # escape() on the path too: if it contains literal "[" or "]", the
-            # Static widget (markup=True) crashes with MarkupError without escape.
-            yield Static(f"Edit proposal: {escape(self.proposal.path)}", id="diff-title")
-            yield Static(_render_diff(self.proposal), id="diff-body")
-            # "[y/N]" is fine as-is: empty square brackets are not a valid Rich
-            # tag, so they don't break the markup.
-            yield Static("Apply the change? [y/N]", id="diff-prompt")
+        body, added, removed = _render_diff(self.proposal)
+        badge, stats = self._badge_and_stats(added, removed)
+        with Vertical(id="modal-wrap"):
+            with Vertical(id="modal-box"):
+                # escape() on the path too: if it contains literal "[" or "]",
+                # the Static widget (markup=True) crashes with MarkupError.
+                yield Static(f"{badge}  {escape(self.proposal.path)}", id="modal-title")
+                yield Static(stats, id="modal-stats")
+                with VerticalScroll():
+                    yield Static(body, id="modal-body")
+                # No literal square brackets here: bare "[y]" would be read by
+                # Rich as an (unknown) markup tag. So we write "y = ...".
+                yield Static(
+                    "[b]y[/b] apply   [b]n[/b]/[b]esc[/b] cancel   (any other key is ignored)",
+                    id="modal-prompt",
+                )
 
     def on_key(self, event) -> None:
-        # Any key resolves the modal: y/Y = yes, anything else = no (safe default).
+        # Explicit answers only: y = yes; n, esc or ctrl+c = no (safe default).
+        # Any other key is ignored (and beeps), instead of silently cancelling.
         if event.key in {"y", "Y"}:
             self.dismiss(True)
-        else:
+        elif event.key in {"n", "N", "escape", "ctrl+c"}:
             self.dismiss(False)
+        else:
+            self.app.bell()
 
 
 class ShellModal(ModalScreen):
-    """Modal that shows a shell command and waits for a y/n answer.
+    """Modal that shows a shell command and waits for an explicit y/n answer.
 
     Like ConfirmModal, but for run_shell proposals: the command is NOT executed
-    until the user answers "y" (safe default = no).
+    until the user answers "y" (safe default = no). Also framed + centered,
+    with the timeout shown and the same explicit y/n/esc key handling.
     """
 
     def __init__(self, proposal: ShellProposal, on_answer):
@@ -543,19 +648,35 @@ class ShellModal(ModalScreen):
         self.on_answer = on_answer
 
     def compose(self) -> ComposeResult:
-        with VerticalScroll():
-            yield Static("Run the command?", id="diff-title")
-            # escape() for the same reason as the diff: if the command contains
-            # literal "[" or "]", without escape Rich would read them as markup.
-            yield Static(escape(self.proposal.command), id="diff-body")
-            yield Static("Run? [y/N]", id="diff-prompt")
+        with Vertical(id="modal-wrap"):
+            with Vertical(id="modal-box"):
+                yield Static("[b yellow]SHELL[/b yellow]  proposed command", id="modal-title")
+                yield Static(
+                    f"timeout: {self.proposal.timeout}s  •  runs with your user privileges",
+                    id="modal-stats",
+                )
+                with VerticalScroll():
+                    # escape() for the same reason as the diff: if the command
+                    # contains literal "[" or "]", without escape Rich would
+                    # read them as markup. The "$ " prefix marks it as a shell
+                    # command; note it is a valid Rich tag, not user content.
+                    yield Static(
+                        f"[b yellow]$ [/b yellow]{escape(self.proposal.command)}",
+                        id="modal-body",
+                    )
+                yield Static(
+                    "[b]y[/b] run   [b]n[/b]/[b]esc[/b] cancel   (any other key is ignored)",
+                    id="modal-prompt",
+                )
 
     def on_key(self, event) -> None:
-        # Any key resolves the modal: y/Y = yes, anything else = no (safe default).
+        # Same explicit key handling as ConfirmModal (see its docstring).
         if event.key in {"y", "Y"}:
             self.dismiss(True)
-        else:
+        elif event.key in {"n", "N", "escape", "ctrl+c"}:
             self.dismiss(False)
+        else:
+            self.app.bell()
 
 
 class AgentApp(App):
@@ -564,9 +685,19 @@ class AgentApp(App):
     # that takes ALL the remaining space (height: 1fr) and scrolls internally
     # when the conversation grows; auto_scroll keeps the newest text visible.
     CSS = """
-    #diff-title { text-style: bold; color: $accent; margin-bottom: 1; }
-    #diff-body { color: $text; border: round $primary 30%; padding: 0 1; }
-    #diff-prompt { color: $warning; margin-top: 1; text-style: bold; }
+    #modal-wrap { align: center middle; }
+    #modal-box {
+        width: 88%; max-width: 140;
+        height: 88%; max-height: 45;
+        border: round $primary 70%;
+        background: $surface;
+        padding: 1 2;
+    }
+    #modal-title { text-style: bold; color: $accent; margin-bottom: 1; }
+    #modal-stats { color: $text-muted; margin-bottom: 1; }
+    #modal-body { border: round $panel; padding: 0 1; }
+    #modal-box VerticalScroll { height: 1fr; }
+    #modal-prompt { color: $warning; margin-top: 1; text-style: bold; }
     #chat { height: 1fr; padding: 0 2; scrollbar-size: 1 2; scrollbar-color: $primary 40%; }
     #command-menu { display: none; height: auto; max-height: 5; margin: 0 2; border: round $primary 40%; padding: 0 1; }
     Input:focus { border: tall $accent 60%; background: $boost; }
@@ -618,16 +749,20 @@ class AgentApp(App):
         # Dropdown menu mode: "commands" (the "/" command list) or "variants"
         # (the reasoning-variant list opened by /variants).
         self._menu_mode = "commands"
-        # Two INDEPENDENT toggles, both OFF by default (the base is chat):
+        # Two MUTUALLY EXCLUSIVE toggles, both OFF by default (the base is chat):
         #   - code_mode:  when ON, every request goes through the multi-agent
         #                 cycle planner -> editor -> reviewer;
         #   - plan_mode:  when ON, only the planner runs (read-only tools):
         #                 it produces a plan and stops, saved in _last_plan.
-        # With both ON, plan_mode wins (plan first, then /code off + /code on
-        # executes the saved plan).
+        # Turning one ON automatically turns the other OFF (see _toggle_code /
+        # _toggle_plan): there is no "both ON" state anymore, because it used to
+        # silently route messages to the planner while the user thought they
+        # were in code mode.
         self._code_mode = False
         self._plan_mode = False
-        # The plan saved by plan mode, executed when turning code mode ON.
+        # The plan saved by plan mode. Consumed by the code-mode branch of
+        # run_turn on the NEXT user message (planner skipped, editor starts
+        # directly with the saved plan + that message).
         self._last_plan = None
         # Per-role conversation histories: each of chat/planner/editor/reviewer
         # keeps its OWN context (own system message + own tools), so prompts stay
@@ -849,33 +984,42 @@ class AgentApp(App):
 
     def _toggle_code(self, text: str) -> None:
         # /code toggles the 3-agent loop; /code on and /code off set it
-        # explicitly. When turning it ON and a plan was saved by plan mode, the
-        # plan is executed immediately (editor -> reviewer) without re-planning.
+        # explicitly. The two modes are MUTUALLY EXCLUSIVE: turning code mode
+        # ON turns plan mode OFF (so a leftover plan toggle cannot silently
+        # steal the next message away from the code-mode cycle).
         if text == "/code":
             self._code_mode = not self._code_mode
         else:
             self._code_mode = text == "/code on"
+        if self._code_mode and self._plan_mode:
+            self._plan_mode = False
+            self._log("[dim]Plan mode: OFF[/dim]")
         self._update_reasoning_signal()
         state = "ON" if self._code_mode else "OFF"
         self._log(f"[dim]Code mode (3-agent loop): {state}[/dim]")
 
-        # /code on with a saved plan: execute it right away.
+        # /code on with a saved plan: we do NOT execute it here. The plan stays
+        # pending and the NEXT user message hands it straight to the editor
+        # (planner skipped). Announcing it tells the user what their next
+        # message will trigger.
         if self._code_mode and self._last_plan:
-            plan = self._last_plan
-            self._last_plan = None
-            self._log("[dim]Executing the saved plan...[/dim]")
-            self.query_one("#input", Input).disabled = True
-            self._execute_plan(plan)
+            self._log(
+                "[dim]Saved plan ready — send your message to execute it (planner skipped).[/dim]"
+            )
 
     def _toggle_plan(self, text: str) -> None:
         # /plan toggles plan mode; /plan on and /plan off set it explicitly.
         # Plan mode ON = only the planner runs (read-only tools), produces a
-        # plan and stops. The plan is saved in _last_plan and executed when
-        # code mode is turned ON.
+        # plan and stops. The plan is saved in _last_plan and executed by the
+        # code-mode cycle on the NEXT user message (planner skipped). Mirror of
+        # _toggle_code: turning plan mode ON turns code mode OFF.
         if text == "/plan":
             self._plan_mode = not self._plan_mode
         else:
             self._plan_mode = text == "/plan on"
+        if self._plan_mode and self._code_mode:
+            self._code_mode = False
+            self._log("[dim]Code mode (3-agent loop): OFF[/dim]")
         self._update_reasoning_signal()
         state = "ON" if self._plan_mode else "OFF"
         self._log(f"[dim]Plan mode: {state}[/dim]")
@@ -955,8 +1099,9 @@ class AgentApp(App):
     def _update_reasoning_signal(self) -> None:
         # Signals the reasoning variant AND the agent mode in TWO places: in the
         # top subtitle and in the input placeholder, so both are always visible
-        # while typing. The mode is derived from the two toggles: plan wins over
-        # code, and the base is chat when both are off.
+        # while typing. The mode is derived from the two toggles, which are
+        # mutually exclusive (turning one ON turns the other OFF), and the
+        # base is chat when both are off.
         if self._plan_mode:
             mode = "plan"
         elif self._code_mode:
@@ -1051,16 +1196,18 @@ class AgentApp(App):
 
     @work(thread=True)
     def run_turn(self, user_text: str) -> None:
-        """Run one turn, based on the two independent toggles.
+        """Run one turn, based on the two mutually exclusive toggles.
 
         - base (both toggles off): the single "chat" role with the old general
           system prompt and ALL tools — the original behavior, one call per
           message.
         - plan mode ON (/plan): only the planner (read-only tools). It produces
           a plan and STOPS — nothing is written. The plan is saved in
-          _last_plan and executed when code mode is turned on (/code on).
+          _last_plan; the next code-mode message executes it (planner skipped).
         - code mode ON (/code): the multi-agent cycle planner -> editor ->
-          reviewer. The planner analyzes the request; if no code change is
+          reviewer. If a plan was saved by plan mode, the planner is skipped
+          and the editor starts directly with the saved plan + this message.
+          Otherwise the planner analyzes the request; if no code change is
           needed it answers directly (marker NO_CHANGES_NEEDED) and the cycle
           stops. Otherwise the plan goes to the editor, which implements it,
           and then to the reviewer, which verifies (reads files, runs tests)
@@ -1069,7 +1216,8 @@ class AgentApp(App):
         """
         if self._plan_mode:
             # Plan mode: planner only (read-only tools), then STOP. The plan is
-            # saved so /code on can execute it without re-planning.
+            # saved so the next code-mode message can execute it without
+            # re-planning.
             plan = self._run_agent_turn("planner", user_text)
             if MARKER_NO_CHANGES in plan:
                 self.call_from_thread(self._enable_input)
@@ -1077,18 +1225,26 @@ class AgentApp(App):
             self._last_plan = plan
             self.call_from_thread(
                 self._log,
-                "[dim]Plan ready. Run /code on to execute it.[/dim]",
+                "[dim]Plan ready. Run /code on, then send your message to execute it.[/dim]",
             )
             self.call_from_thread(self._enable_input)
             return
 
         if self._code_mode:
-            # Code mode: the multi-agent cycle.
+            # Code mode: the multi-agent cycle. If a plan was saved by plan
+            # mode, skip the planner entirely: hand the saved plan + this
+            # message straight to the editor (the user already planned).
+            if self._last_plan is not None:
+                plan = self._last_plan
+                self._last_plan = None
+                self._execute_plan(plan, user_text)
+                return
+            # No saved plan: normal cycle, planner first.
             plan = self._run_agent_turn("planner", user_text)
             if MARKER_NO_CHANGES in plan:
                 self.call_from_thread(self._enable_input)
                 return
-            self._execute_plan(plan)
+            self._execute_plan(plan, user_text)
             return
 
         # Base: behave like the original single agent.
@@ -1096,16 +1252,19 @@ class AgentApp(App):
         self.call_from_thread(self._enable_input)
 
     @work(thread=True)
-    def _execute_plan(self, plan: str) -> None:
+    def _execute_plan(self, plan: str, user_request: str | None = None) -> None:
         """Editor -> reviewer cycle for a given plan (worker thread).
 
         Runs the editor on the plan, then the reviewer; the reviewer's feedback
         goes back to the editor up to REVISION_LIMIT times. Re-enables the input
-        at the end.
+        at the end. `user_request` (the original message, when available) is
+        prepended to the editor's first input AND kept in every revision
+        handoff, so the editor never loses the original instruction (e.g.
+        "implement 6").
         """
         # A dim rule separates each role's block so the multi-agent flow reads
         # like distinct sections instead of one continuous stream.
-        editor_input = f"Plan:\n{plan}"
+        editor_input = _build_editor_input(plan, user_request)
         approved = False
         for revision in range(REVISION_LIMIT + 1):
             if revision > 0:
@@ -1124,11 +1283,14 @@ class AgentApp(App):
                 approved = True
                 break
             # Reviewer wants fixes: feed its feedback back to the editor.
+            # The user's original request is re-prepended so it survives every
+            # revision round (the editor must keep honoring "implement 6").
             editor_input = (
-                f"Plan:\n{plan}\n\n"
-                f"Editor changes:\n{editor_out}\n\n"
-                f"Reviewer feedback:\n{verdict}\n\n"
-                "Fix the issues above."
+                (f"User request:\n{user_request}\n\n" if user_request else "")
+                + f"Plan:\n{plan}\n\n"
+                + f"Editor changes:\n{editor_out}\n\n"
+                + f"Reviewer feedback:\n{verdict}\n\n"
+                + "Fix the issues above."
             )
 
         # If we exhausted the revisions without approval, say so clearly: the
@@ -1205,6 +1367,10 @@ class AgentApp(App):
             self.call_from_thread(self._flush_stream)
 
             tool_calls = message.get("tool_calls") or []
+            # Belt-and-suspenders: _chat() already strips reasoning_content,
+            # but pop it here too so no future caller of _chat() can
+            # reintroduce it into history.
+            message.pop("reasoning_content", None)
             msgs.append(message)
 
             if not tool_calls:
@@ -1230,7 +1396,7 @@ class AgentApp(App):
                 raw_arguments = tool_call["function"].get("arguments", "{}")
 
                 # DeepSeek returns arguments as a JSON STRING: we parse them
-                # ourselves (unlike Ollama, which gives them already as a dict).
+                # ourselves.
                 try:
                     arguments = json.loads(raw_arguments)
                 except json.JSONDecodeError:
@@ -1243,7 +1409,15 @@ class AgentApp(App):
                 if function is None:
                     result = f"Unknown tool: {tool_name}"
                 else:
-                    result = function(**arguments)
+                    # The model can hallucinate arguments that the tool does not
+                    # accept (e.g. it assumes read_file has a start_line param).
+                    # NEVER let that crash the worker: return the error as a
+                    # normal tool result so the model sees it and can correct
+                    # itself instead of killing the whole turn.
+                    try:
+                        result = function(**arguments)
+                    except TypeError as exc:
+                        result = f"Tool {tool_name} call failed: {exc}"
 
                 # Structured results (ToolResult): details go only to the log;
                 # the model gets only the text (content).
@@ -1253,9 +1427,10 @@ class AgentApp(App):
                     result = result.content
 
                 # edit_file/copy_file do NOT write: they return an EditProposal.
-                # Here we ask the user for confirmation via a modal.
+                # Here we ask the user for confirmation via a modal. We pass the
+                # tool name so the modal can badge the proposal EDIT vs COPY.
                 if isinstance(result, EditProposal):
-                    result = self._confirm_edit(result)
+                    result = self._confirm_edit(result, tool_name)
 
                 # run_shell does NOT execute: it returns a ShellProposal. Same
                 # confirmation pattern: show the command, execute only on "y".
@@ -1271,7 +1446,7 @@ class AgentApp(App):
         # (markers) and hand it off to the next role.
         return final_text
 
-    def _confirm_edit(self, proposal: EditProposal):
+    def _confirm_edit(self, proposal: EditProposal, action: str):
         """Block the worker thread until the user answers the modal.
 
         THE PROBLEM: this code runs in the worker thread, but the modal must be
@@ -1292,7 +1467,7 @@ class AgentApp(App):
             event.set()
 
         # Push the modal onto the event loop from the worker thread.
-        self.call_from_thread(self._show_confirm, proposal, on_answer)
+        self.call_from_thread(self._show_confirm, proposal, action, on_answer)
 
         # Block this worker thread until the modal is dismissed.
         event.wait()
@@ -1306,11 +1481,11 @@ class AgentApp(App):
             return "File modified."
         return "Edit cancelled by the user."
 
-    def _show_confirm(self, proposal: EditProposal, on_answer) -> None:
+    def _show_confirm(self, proposal: EditProposal, action: str, on_answer) -> None:
         # push_screen shows the modal; `callback` receives the dismiss result
         # (True/False) and forwards it to on_answer, which releases the waiting
         # thread.
-        self.push_screen(ConfirmModal(proposal, on_answer), callback=on_answer)
+        self.push_screen(ConfirmModal(proposal, action, on_answer), callback=on_answer)
 
     def _confirm_shell(self, proposal: ShellProposal):
         """Block the worker thread until the user confirms the shell command.

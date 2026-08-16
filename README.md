@@ -14,7 +14,8 @@ multi-agent loop (planner → editor → reviewer) for code changes.
 - Shell commands are proposed, never executed until you press `y`
 - Sandbox: `edit_file`/`copy_file` can only write inside the project root
 - `/code` multi-agent mode: planner → editor → reviewer (with revision rounds)
-- `/plan` plan mode: the planner produces a plan, then `/code on` executes it
+- `/plan` plan mode: the planner produces a plan; in code mode your next
+  message executes it (planner skipped)
 - Slash-command dropdown with live filtering (`/variants`, `/code`, `/plan`,
   `/new`, `/exit`)
 
@@ -64,23 +65,30 @@ Optional environment variables:
 | ------------- | ---------------------------------------------------- |
 | `/variants`   | Choose the reasoning variant (`off`/`low`/`high`/`max`) |
 | `/code`       | Toggle the planner → editor → reviewer loop          |
-| `/code on`    | Turn code mode on; executes a saved plan if present   |
+| `/code on`    | Turn code mode on; a plan saved by plan mode is executed by your next message |
 | `/plan`       | Toggle plan mode (planner only, stops after the plan) |
 | `/new`        | Start a new session (resets all histories)           |
 | `/exit`       | Quit the application                                 |
+
+`/plan` and `/code` are mutually exclusive: turning one on turns the other off.
 
 ### Tools available to the model
 
 | Tool               | Description                                        |
 | ------------------ | -------------------------------------------------- |
 | `get_current_time` | Current local time                                 |
-| `read_file`        | Read a UTF-8 text file                             |
-| `list_files`       | List files in a directory                          |
+| `read_file`        | Read a UTF-8 text file (optionally a line range)   |
+| `list_files`       | List files and directories (dirs marked with `/`, optional recursive) |
+| `grep`             | Regex search across files (skips `.git`, `.venv`, …) |
+| `find_files`       | Find files by glob pattern (e.g. `test_*.py`)      |
 | `load_skill`       | Load a Markdown skill from `./skills`              |
 | `edit_file`        | Propose an edit (confirmed by the user, sandboxed) |
+| `write_file`       | Create a new file (confirmed by the user, sandboxed; refuses existing files) |
 | `copy_file`        | Copy a file into the sandbox (confirmed)           |
 | `run_shell`        | Propose a shell command (confirmed by the user)    |
 | `calculate`        | Safe arithmetic (AST-whitelisted, no `eval` abuse) |
+| `save_note`        | Save a note to the local `notes.txt` (written immediately, no confirmation) |
+| `read_notes`       | Read all saved notes from the local `notes.txt`    |
 | `search_web`       | DuckDuckGo web search (no API key needed)          |
 
 ## Multi-agent code mode
@@ -90,25 +98,31 @@ system prompt, tool set and history:
 
 1. **planner** — analyzes the request. If no code change is needed it answers
    directly; otherwise it produces a step-by-step plan.
-2. **editor** — implements the plan with `edit_file`/`copy_file`/`run_shell`
-   (every change still confirmed by you via modal).
+2. **editor** — implements the plan with `edit_file`/`write_file`/`copy_file`/
+   `run_shell` (every change still confirmed by you via modal).
 3. **reviewer** — reads the changes, compares them with the plan and runs the
    tests. It ends with `APPROVED` or `REVISIONS_NEEDED`; feedback loops back
    to the editor (up to 2 revision rounds).
 
 `/plan on` runs only the planner, saves the plan, and stops. Turning `/code on`
-afterwards executes the saved plan directly.
+afterwards **arms** the saved plan; your next message hands it straight to the
+editor (the planner is skipped), with your message prepended as an instruction
+— so `/plan` → ask → `/code on` → "implement 6" goes directly to the editor.
 
 ## Safety model
 
-- `edit_file` and `copy_file` **never write**: they return an `EditProposal`
-  shown as a colored diff in a modal. The file is written only after `y`.
+- `edit_file`, `write_file` and `copy_file` **never write**: they return an
+  `EditProposal` shown as a colored diff in a modal. The file is written only
+  after `y`. (`write_file` additionally refuses to touch existing files —
+  modifying an existing file requires `edit_file`, which forces a read first.)
 - All paths are resolved **before** the sandbox check; `..` cannot escape
   `EDIT_ROOT`.
 - `run_shell` never executes: it returns a `ShellProposal` shown in a modal.
   Execution happens only after confirmation.
 - `calculate` parses the expression with `ast` and accepts only a strict
   whitelist of node types; `eval` runs with empty `__builtins__`.
+- The only tool that writes without confirmation is `save_note` (a low-risk
+  append to `EDIT_ROOT/notes.txt`).
 - The API key is read from the environment, never hardcoded.
 
 ## Project layout

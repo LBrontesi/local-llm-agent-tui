@@ -10,7 +10,7 @@ The function that does the real work is `_search_web`; it is registered in the
 model asks for "search_web".
 
 Flow when the model calls the tool:
-1. Qwen asks for search_web(query="...", max_results=5);
+1. The model asks for search_web(query="...", max_results=5);
 2. agent.py runs search_tool.func(query="...", max_results=5);
 3. `_search_web` requests DuckDuckGo, parses the HTML with HTMLParser
    (standard library, ZERO new dependencies) and returns a ToolResult:
@@ -186,8 +186,8 @@ def _search_web(query: str, max_results: int = 5) -> ToolResult:
         )
 
     # Build the text readable by the model: one line per result. The
-    # "title | URL | snippet" format on a single line makes it easy for Qwen
-    # to tell the three fields apart without a JSON format to parse.
+    # "title | URL | snippet" format on a single line makes it easy for the
+    # model to tell the three fields apart without a JSON format to parse.
     lines = []
     for result in results:
         title = _clean_text(result["title"]) or "(no title)"
@@ -206,7 +206,7 @@ def _search_web(query: str, max_results: int = 5) -> ToolResult:
 # The actual tool: a Tool instance with an EXPLICIT schema. Note the difference
 # from the tools in tools.py: here `parameters` is written by hand (name, type,
 # description, required-ness) instead of being inferred from the type hints.
-# Ollama will send this exact schema to the model.
+# The harness sends this exact schema to the model.
 search_tool = Tool(
     name="search_web",
     description=(

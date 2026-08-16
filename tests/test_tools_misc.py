@@ -12,25 +12,11 @@ import pytest
 
 from tools import (
     calculate,
-    calculate_total,
     get_current_time,
     load_skill,
     read_notes,
     save_note,
 )
-
-
-class TestCalculateTotal:
-    def test_basic_multiplication(self):
-        assert calculate_total(2.5, 4) == 10.0
-
-    def test_zero_quantity(self):
-        assert calculate_total(9.99, 0) == 0.0
-
-    def test_returns_float(self):
-        # With a float price the result is a float; with two ints Python
-        # returns an int, so the test uses a float input on purpose.
-        assert isinstance(calculate_total(3.5, 2), float)
 
 
 class TestCalculate:

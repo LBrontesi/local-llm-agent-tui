@@ -1,8 +1,8 @@
-"""Tools available to the Qwen agent.
+"""Tools available to the DeepSeek agent.
 
-Each function here becomes a "tool" that the model can call. Ollama reads the
-function name, its docstring (as the description) and its type hints (as the
-argument schema) to build the tool definition it advertises to the model.
+Each function here becomes a "tool" that the model can call. The harness
+builds the tool definition from the function name, its docstring (as the
+description) and its type hints (as the argument schema).
 
 CONVENTIONS OF THIS FILE (for re-reading):
 - Every function is "pure": no print(), no input(), no undeclared side
@@ -11,8 +11,8 @@ CONVENTIONS OF THIS FILE (for re-reading):
 - Errors are NOT raised with raise: a descriptive string is returned
   ("File not found: ..."). An exception would crash the agent loop; a string
   lets the model understand and try to correct itself.
-- Every parameter has a type hint: that is what Ollama uses to build the JSON
-  schema of the tool's arguments.
+- Every parameter has a type hint: that is what the harness uses to build the
+  JSON schema of the tool's arguments.
 - The docstring is the description the model reads to decide WHEN to use the
   tool: it must be written with whoever reads it (the model) in mind.
 """
@@ -26,6 +26,13 @@ from datetime import datetime
 from pathlib import Path
 from dataclasses import dataclass
 import difflib
+# re: to compile the regex patterns the model passes to grep(). We compile
+#   them ourselves (never eval) so a malformed pattern can be caught and
+#   reported as a friendly error string instead of crashing the agent loop.
+# fnmatch: glob-style name matching ("*.py") used by find_files(), with the
+#   same case-sensitive semantics as pathlib's own glob implementation.
+import re
+import fnmatch
 # ast: to validate the calculate() expression before evaluating it (never
 # direct eval on model input). math: whitelisted math functions and constants
 # (sqrt, sin, pi, e, ...).
@@ -148,8 +155,20 @@ class EditProposal:
     # proposal with old="" means "create a new file".
 
 
-def read_file(path: str) -> str:
-    """Read the content of a UTF-8 text file."""
+def read_file(
+    path: str,
+    start_line: int | None = None,
+    end_line: int | None = None,
+) -> str:
+    """Read a UTF-8 text file, optionally only a line range.
+
+    start_line/end_line are 1-based and INCLUSIVE: read_file("a.py", 10, 20)
+    returns lines 10..20. Omit both to read the whole file.
+
+    Why ranges? Big files flood the model's context (see CONTEXT_WINDOW.md,
+    proposal 2.8): with ranges the model can read a file in chunks and the
+    harness caps what it can request at once.
+    """
     file_path = Path(path)
 
     # Return friendly error strings instead of raising exceptions:
@@ -161,7 +180,31 @@ def read_file(path: str) -> str:
     if not file_path.is_file():
         return f"Path is not a file: {path}"
 
-    return file_path.read_text(encoding="utf-8")
+    # Validate the requested range BEFORE reading (cheap, friendly errors).
+    if start_line is not None and start_line < 1:
+        return f"Invalid start_line {start_line}: line numbers are 1-based."
+    if (
+        start_line is not None
+        and end_line is not None
+        and end_line < start_line
+    ):
+        return f"Invalid range: end_line ({end_line}) < start_line ({start_line})."
+
+    if start_line is None and end_line is None:
+        # No range requested: plain whole-file read (most common case).
+        return file_path.read_text(encoding="utf-8")
+
+    lines = file_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    if start_line is not None and start_line > len(lines):
+        return f"start_line {start_line} beyond file end ({len(lines)} lines)."
+    if end_line is not None and end_line > len(lines):
+        # Clamp instead of erroring: "read to the end" should just work even
+        # if the model guessed the file length wrong.
+        end_line = len(lines)
+
+    start_idx = (start_line - 1) if start_line is not None else 0
+    end_idx = end_line if end_line is not None else len(lines)
+    return "".join(lines[start_idx:end_idx])
 
 
 def edit_file(path: str, new_content: str) -> EditProposal | str:
@@ -210,35 +253,14 @@ def edit_file(path: str, new_content: str) -> EditProposal | str:
     if new_content == old_content:
         return "No changes needed."
 
-    # Anti-hallucination guard: if the file already exists (has real content)
-    # but the model proposes a typical placeholder content (e.g. "File content
-    # here..."), it almost certainly has NOT read the file and is making it
-    # up. Instead of proposing the edit, we tell it explicitly.
+    # Anti-hallucination guard: if the model proposes typical placeholder
+    # content ("file content here...") it almost certainly has NOT read the
+    # real file and is making it up. Instead of proposing the edit, we tell it
+    # explicitly. See _looks_like_placeholder for the full rationale.
     if file_path.exists():
-        placeholder_tokens = [
-            "file content here",
-            "your text here",
-            "insert text here",
-            "lorem ipsum",
-            "placeholder",
-            "esempio di contenuto",
-        ]
-        # We only check the tokens the model has INTRODUCED, not the ones
-        # already present in the file: a file can legitimately contain a word
-        # of the list in its own source code (e.g. "esempio di contenuto" is in
-        # the list below) — without the comparison with old_content, every edit
-        # to that file would be rejected (false positive). A token already
-        # present before the edit cannot be a hallucination: the model read it
-        # there. For NEW files old_content is empty, so any token is considered
-        # introduced and the check stays complete.
-        lowered = new_content.lower()
-        old_lowered = old_content.lower()
-        if any(token in lowered and token not in old_lowered for token in placeholder_tokens):
-            return (
-                "The proposed content looks like a placeholder, not the real "
-                "file content. You must first read the file with read_file, "
-                "then pass its real content as new_content."
-            )
+        error = _looks_like_placeholder(new_content, old_content)
+        if error:
+            return error
 
     # All good: build the proposal WITHOUT writing.
     # The file will be written by agent.py only after the user's confirmation.
@@ -248,6 +270,101 @@ def edit_file(path: str, new_content: str) -> EditProposal | str:
         path=str(file_path),
         old_content=old_content,
         new_content=new_content,
+    )
+
+
+# --- write_file(): create a NEW file -----------------------------------------
+#
+# Why a dedicated tool when edit_file can already create files (old_content="")?
+# Because for the MODEL the semantics matter: edit_file implies "modify what
+# exists", write_file implies "put this content on disk". A dedicated tool lets
+# the model express "create a new file" without having to reason about what the
+# old content might be — and it lets US enforce a stricter rule: write_file
+# REFUSES to touch existing files, so a model can never silently overwrite
+# something it never read. To rewrite an existing file it must go through
+# edit_file, which forces a read first (and its placeholder guard).
+
+# Tokens that mark a text as "probably not real content". If the model proposes
+# NEW content containing one of these, it almost certainly has NOT read the
+# real file and is making the content up. Shared by edit_file and write_file.
+_PLACEHOLDER_TOKENS = [
+    "file content here",
+    "your text here",
+    "insert text here",
+    "lorem ipsum",
+    "placeholder",
+    "esempio di contenuto",
+]
+
+
+def _looks_like_placeholder(new_content: str, old_content: str) -> str | None:
+    """Return an error string if the proposed content looks placeholder-ish.
+
+    The check only considers tokens the model has INTRODUCED, not the ones
+    already present in the file: a file can legitimately contain a word of the
+    list in its own source code (e.g. "esempio di contenuto" is in the list
+    above) — without the comparison with old_content, every edit to that file
+    would be rejected (false positive). A token already present before the edit
+    cannot be a hallucination: the model read it there. For NEW files
+    old_content is empty, so any token is considered introduced and the check
+    stays complete.
+    """
+    lowered = new_content.lower()
+    old_lowered = old_content.lower()
+    if any(token in lowered and token not in old_lowered for token in _PLACEHOLDER_TOKENS):
+        return (
+            "The proposed content looks like a placeholder, not the real "
+            "file content. You must first read the file with read_file, "
+            "then pass its real content."
+        )
+    return None
+
+
+def write_file(path: str, content: str) -> EditProposal | str:
+    """Propose creating a NEW file inside the sandbox. Does NOT write anything.
+
+    Returns an EditProposal (proposal not applied) or a string for error
+    cases. The file must NOT exist yet: to modify an existing file use
+    edit_file (and read it first with read_file). Like every write tool here,
+    the actual writing happens in agent.py only after the user's "y".
+    """
+    # Same sandbox anchoring as edit_file: nest the model-supplied path inside
+    # EDIT_ROOT, resolve it (so ".." is neutralized BEFORE the comparison) and
+    # verify the result is still inside the root.
+    file_path = (EDIT_ROOT / path).resolve()
+
+    # Security check on the resolved path, identical to edit_file: the model
+    # can pass "../" or an absolute path, but the final file must live inside
+    # the sandbox or the proposal is refused without even asking the user.
+    if not file_path.is_relative_to(EDIT_ROOT):
+        return f"Invalid path: {path}"
+
+    # The one rule that separates write_file from edit_file: the file must be
+    # NEW. If it exists we refuse and point the model at the right tool — an
+    # overwrite of unread content is exactly the mistake this tool exists to
+    # prevent. (edit_file requires reading the current content first, so the
+    # model cannot blindly destroy an existing file there either.)
+    if file_path.exists():
+        return (
+            f"File already exists: {path}. Use edit_file to modify it "
+            "(read it first with read_file, then pass the full new content)."
+        )
+
+    # Placeholder guard: for a NEW file any placeholder token is "introduced"
+    # (there is no old content it could have read), so the check is complete.
+    # This rejects stubs like "File content here..." the model sometimes emits
+    # when it has not actually thought about what the file should contain.
+    error = _looks_like_placeholder(content, "")
+    if error:
+        return error
+
+    # Build the proposal WITHOUT writing: old_content="" tells agent.py to
+    # show the full content as a "new file" diff in the confirmation modal.
+    # The file is written only after the user confirms with "y".
+    return EditProposal(
+        path=str(file_path),
+        old_content="",
+        new_content=content,
     )
 
 
@@ -315,8 +432,19 @@ def copy_file(source: str, destination: str) -> EditProposal | str:
 
 
 
-def list_files(path: str) -> str:
-    """List all files in a directory."""
+def list_files(
+    path: str = ".",
+    recursive: bool = False,
+    max_results: int = 200,
+) -> str:
+    """List files and directories in a directory.
+
+    Directories are marked with a trailing '/'; the listing is sorted
+    alphabetically, with paths relative to the given directory. With
+    recursive=True the whole subtree is listed (skipping .git/.venv/...);
+    recursion and result count are capped by recursive/max_results. Returns
+    "No files found in {path}." when the directory is empty.
+    """
     dir_path = Path(path)
 
     # Return friendly error strings instead of raising exceptions:
@@ -328,26 +456,320 @@ def list_files(path: str) -> str:
     if not dir_path.is_dir():
         return f"Path is not a directory: {path}"
 
-    # iterart() lists ALL items (files and folders); we filter with
-    # `if f.is_file()` to keep only the files. The result is a list of Path
-    # objects: we extract the names with f.name.
-    files = [f for f in dir_path.iterdir() if f.is_file()]
-    # "\n".join(...) joins the names with a newline: so the model receives a
-    # readable list, one line per file.
-    return "\n".join([f.name for f in files])   
+    entries = []      # relative paths; directories get a trailing '/'
+    truncated = False # True once max_results is hit and we stop scanning
+
+    if recursive:
+        # dir_path.walk() (Python 3.12+) yields one (current_dir, dirnames,
+        # filenames) triple per directory, top-down. We modify dirnames in
+        # place to PRUNE the ignored subtrees (same as grep/find_files): .git,
+        # .venv etc. are never even visited, so a big project stays fast.
+        for current, dirnames, filenames in dir_path.walk():
+            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+            for dirname in dirnames:
+                entries.append(f"{str((current / dirname).relative_to(dir_path))}/")
+                if len(entries) >= max_results:
+                    truncated = True
+                    break
+            if truncated:
+                break
+            for filename in filenames:
+                entries.append(str((current / filename).relative_to(dir_path)))
+                if len(entries) >= max_results:
+                    truncated = True
+                    break
+            if truncated:
+                break
+    else:
+        # Non-recursive: only the top level. _SKIP_DIRS pruning is NOT applied
+        # here (the ignored folders are themselves part of the listing).
+        for item in dir_path.iterdir():
+            entries.append(item.name + "/" if item.is_dir() else item.name)
+            if len(entries) >= max_results:
+                truncated = True
+                break
+
+    if not entries:
+        return f"No files found in {path}."
+    # Sort for a deterministic answer: the iterdir/walk order is filesystem-
+    # dependent, exactly like find_files sorts its output.
+    entries.sort()
+    out = "\n".join(entries)
+    if truncated:
+        out += f"\n...(truncated at {max_results} results)"
+    return out
 
 
+# --- grep(): content search across project files -----------------------------
+#
+# read_file can only read ONE file at a time, and the model must already know
+# WHICH file contains what it is looking for. grep is the answer to "I know a
+# word/regex, but not the file": it walks the directory tree, scans every text
+# file line by line and reports each match as "path:line: content".
+#
+# This is a big context saver: instead of reading whole files just to find one
+# function definition, the model receives only the matching lines (see
+# CONTEXT_WINDOW.md, proposal 2.8 — tool results must be capped).
+#
+# SAFETY NOTES:
+# - It is a pure READ operation: like read_file/list_files it never writes, so
+#   it is not limited to the EDIT_ROOT sandbox (the sandbox only gates writes).
+# - Regexes are compiled with the `re` module: a broken pattern raises a
+#   re.error, which we catch and turn into a friendly string (same convention
+#   as the rest of the file: errors are returned, never raised).
+# - Two caps protect the model's context: max_results stops the scan after N
+#   matches, and each reported line is truncated to a fixed width.
+# - Heavy folders (.git, .venv, node_modules, ...) are skipped: they would
+#   flood the output with third-party matches and make every scan slow.
 
-def calculate_total(price: float, quantity: int) -> float:
-    """Calculate the total price."""
-    # Simple multiplication; the model calls this instead of doing math in
-    # its own text output (LLMs are unreliable at arithmetic).
-    return price * quantity
+# Directory NAMES (not paths) that grep and find_files never descend into.
+# They hold machine-generated code (virtualenvs, build caches, dependencies,
+# VCS internals): searching them yields noise the model does not need and can
+# easily be 100x bigger than the real project code.
+_SKIP_DIRS = {
+    ".git",
+    ".venv",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".idea",
+    ".vscode",
+}
+
+# Max width of a single reported line (in characters). Longer lines are
+# truncated: the match context is almost always near the start, and a 5000-char
+# minified line would flood the context for no benefit.
+_MAX_LINE_WIDTH = 200
+
+
+def grep(
+    pattern: str,
+    path: str = ".",
+    recursive: bool = True,
+    case_sensitive: bool = True,
+    max_results: int = 50,
+) -> str:
+    """Search files under a directory for a regex pattern; return matching lines.
+
+    Returns one "relative/path:lineno: content" line per match. The pattern is
+    a Python regex (plain text usually works as-is); set case_sensitive=False
+    for case-insensitive matching. Recursion and result count are capped by
+    recursive/max_results. Directories like .git or .venv are never searched.
+    """
+    # The directory to scan, relative to the working directory. ".".resolve()
+    # is NOT applied here: we keep the path as given so the error messages
+    # echo exactly what the model passed (a resolved absolute path is harder
+    # for the model to relate back to its own input).
+    dir_path = Path(path)
+
+    # Friendly errors instead of exceptions (same convention as list_files):
+    # the model receives the string and can correct the path.
+    if not dir_path.exists():
+        return f"Directory not found: {path}"
+    if not dir_path.is_dir():
+        return f"Path is not a directory: {path}"
+
+    # Compile the regex ONCE, before scanning: re.compile fails fast with a
+    # re.error if the pattern is malformed (e.g. an unclosed parenthesis the
+    # model generated), and we report that instead of crashing the agent loop.
+    # The IGNORECASE flag is only added when case_sensitive=False, so the
+    # default behavior matches exactly what a developer's `grep` would do.
+    try:
+        flags = 0 if case_sensitive else re.IGNORECASE
+        regex = re.compile(pattern, flags)
+    except re.error as exc:
+        return f"Invalid regex pattern: {pattern} ({exc})"
+
+    results = []          # formatted "path:line: content" lines
+    skipped_binary = 0    # count of non-UTF-8 files (binaries) skipped
+    truncated = False     # True once max_results is hit and we stop scanning
+
+    # dir_path.walk() (Python 3.12+) is the filesystem walker: it yields one
+    # (current_dir, dirnames, filenames) triple per directory, top-down. Unlike
+    # rglob it gives us the `dirnames` LIST, which we can modify in place to
+    # PRUNE the walk: removing a name here means that subtree is never visited,
+    # so .git/.venv/etc. are not just filtered but never even descended into —
+    # on a big project that is the difference between scanning 200 files and
+    # scanning 50.000.
+    for current, dirnames, filenames in dir_path.walk():
+        # Prune: delete every ignored directory name from dirnames BEFORE the
+        # walker descends. The comparison is by NAME so any .git/.venv folder
+        # at any depth is cut. Note we prune the CHILDREN, never the starting
+        # directory itself: if the user explicitly asked to grep inside a
+        # folder named "node_modules", that root is still searched — only its
+        # own ignored subfolders are cut.
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+        # Non-recursive mode: clear dirnames so the walker does not descend
+        # below the starting directory at all.
+        if not recursive:
+            dirnames.clear()
+
+        # filenames holds only the FILES directly inside `current`: no need to
+        # check is_file() (the walker already classifies entries). Iterating
+        # per file keeps memory flat even on huge trees.
+        for filename in filenames:
+            candidate = current / filename
+
+            # Read as UTF-8. Binary files (images, compiled objects, archives)
+            # raise UnicodeDecodeError: we skip them and count how many, so the
+            # model knows why a match in, say, a PDF did not show up.
+            try:
+                content = candidate.read_text(encoding="utf-8")
+            except (UnicodeDecodeError, OSError):
+                skipped_binary += 1
+                continue
+
+            # Line-by-line match. splitlines() drops the newline characters, so
+            # the reported content is already clean; enumerating from 1 gives
+            # real file line numbers the model can use with
+            # read_file(start_line=...).
+            for lineno, line in enumerate(content.splitlines(), start=1):
+                if not regex.search(line):
+                    continue
+
+                # Trim trailing whitespace and cut to _MAX_LINE_WIDTH. The
+                # "..." suffix makes the truncation visible so the model knows
+                # the full line is longer and can read_file that specific
+                # range if needed.
+                clipped = line.rstrip()
+                if len(clipped) > _MAX_LINE_WIDTH:
+                    clipped = clipped[:_MAX_LINE_WIDTH] + "..."
+                results.append(f"{candidate.relative_to(dir_path)}:{lineno}: {clipped}")
+
+                # Context cap: stop collecting as soon as the budget is spent.
+                # We do NOT stop reading the current file mid-way (simpler, and
+                # a single file rarely overflows the cap alone).
+                if len(results) >= max_results:
+                    truncated = True
+                    break
+            if truncated:
+                # Abort the file loop too: no point reading more files once
+                # the answer is complete.
+                break
+        if truncated:
+            # And finally abort the walk itself: dir_path.walk() is a generator,
+            # so breaking here really stops visiting directories.
+            break
+
+    # Assemble the answer. Note the walk order is filesystem-dependent (do not
+    # rely on it); find_files sorts its output for determinism, grep does not
+    # (sorting matches by path would mix line numbers from different files in
+    # an order that does not reflect where the model should look first).
+    if not results:
+        return f"No matches for {pattern!r} in {dir_path}."
+    out = "\n".join(results)
+    # Tell the model the list was cut, so it can narrow the search (better
+    # pattern, smaller directory) instead of assuming there are only 50
+    # matches.
+    if truncated:
+        out += f"\n...(truncated at {max_results} results)"
+    if skipped_binary:
+        out += f"\n(skipped {skipped_binary} non-text files)"
+    return out
+
+
+# --- find_files(): locate files by glob pattern ------------------------------
+#
+# The counterpart of grep: grep finds CONTENT, find_files finds FILES by name.
+# The model often knows the shape of a file ("tests/test_*.py",
+# "**/*_view.py") but not where it lives; reading a whole directory listing
+# and reasoning on it is wasteful and error-prone, so we let the filesystem do
+# the matching with the standard glob syntax the model already knows.
+#
+# SAFETY NOTES: pure read, no sandbox restriction (like grep). The only guards
+# are the same _SKIP_DIRS pruning and the max_results cap.
+
+def find_files(
+    pattern: str = "*",
+    path: str = ".",
+    recursive: bool = True,
+    max_results: int = 50,
+) -> str:
+    """Find files under a directory whose name matches a glob pattern.
+
+    The pattern uses standard glob syntax (e.g. "*.py", "test_*.py", "**/README*").
+    Returns one relative path per line, sorted alphabetically. Directories like
+    .git or .venv are never searched.
+    """
+    dir_path = Path(path)
+
+    # Friendly errors instead of exceptions, same as every other tool here:
+    # the model reads the string and can correct the path it passed.
+    if not dir_path.exists():
+        return f"Directory not found: {path}"
+    if not dir_path.is_dir():
+        return f"Path is not a directory: {path}"
+
+    # A pattern containing "/" addresses whole SUBTREES ("tests/test_*.py",
+    # "**/*_view.py"): pathlib.glob understands "/" and "**" natively, so we
+    # delegate those to it. A plain name pattern ("*.py", "test_*") is matched
+    # per-file with fnmatch inside our own pruned walk below.
+    #
+    # Why two paths? glob() alone cannot prune _SKIP_DIRS (it would scan all
+    # of .venv too), while fnmatch alone does not understand "/" or "**".
+    # Each pattern shape takes the route that handles it correctly.
+    if "/" in pattern:
+        matches = []   # relative paths, built by the loop below
+        truncated = False
+        for candidate in dir_path.glob(pattern):
+            # Only regular FILES are reported; glob also yields directories
+            # when the pattern matches one.
+            if not candidate.is_file():
+                continue
+            # _SKIP_DIRS guard: glob cannot prune, so we filter the result
+            # here. candidate.parts contains every path component, so a file
+            # inside .venv is rejected even if the pattern explicitly named it.
+            if any(part in _SKIP_DIRS for part in candidate.parts):
+                continue
+            matches.append(str(candidate.relative_to(dir_path)))
+            # Context cap: stop collecting once the budget is spent.
+            if len(matches) >= max_results:
+                truncated = True
+                break
+    else:
+        # Plain name pattern: our own walk, with the SAME pruning as grep
+        # (dirnames is modified in place so ignored subtrees are never
+        # visited). fnmatch.fnmatchcase matches the pattern against the bare
+        # FILE NAME, exactly like pathlib's glob does internally (and it is
+        # always case-sensitive, so results are deterministic on every OS).
+        matches = []
+        truncated = False
+        for current, dirnames, filenames in dir_path.walk():
+            # Prune ignored folders before descending (see grep for the full
+            # rationale). The CHILDREN are pruned, never the root itself, so
+            # an explicit search inside a folder named like a skip-dir still
+            # works.
+            dirnames[:] = [d for d in dirnames if d not in _SKIP_DIRS]
+            # Non-recursive mode: never descend below the starting directory.
+            if not recursive:
+                dirnames.clear()
+            for filename in filenames:
+                if not fnmatch.fnmatchcase(filename, pattern):
+                    continue
+                matches.append(str((current / filename).relative_to(dir_path)))
+                # Context cap: stop the walk as soon as the budget is spent.
+                if len(matches) >= max_results:
+                    truncated = True
+                    break
+            if truncated:
+                break
+
+    if not matches:
+        return f"No files found matching {pattern!r} in {dir_path}."
+    # Sort for a deterministic answer: the model must never guess the order of
+    # a directory walk (it differs between filesystems and runs).
+    matches.sort()
+    out = "\n".join(matches)
+    if truncated:
+        out += f"\n...(truncated at {max_results} results)"
+    return out
 
 
 # --- calculate(): general-purpose safe calculator ---------------------------
 #
-# The model often needs arithmetic beyond calculate_total (percentages,
+# The model often needs arithmetic beyond simple operations (percentages,
 # averages, conversions...). LLMs are unreliable at math, so instead of doing
 # the computation in its own text output the model calls this tool.
 #

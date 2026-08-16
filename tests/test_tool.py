@@ -21,7 +21,7 @@ class TestTool:
         tool = Tool(name="t", description="d", parameters={}, func=len)
         assert tool.requires_confirmation is False
 
-    def test_ollama_schema(self):
+    def test_schema(self):
         params = {"type": "object", "properties": {}}
         tool = Tool(
             name="my_tool",
@@ -29,7 +29,7 @@ class TestTool:
             parameters=params,
             func=len,
         )
-        assert tool.to_ollama_schema() == {
+        assert tool.to_schema() == {
             "type": "function",
             "function": {
                 "name": "my_tool",

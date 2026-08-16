@@ -74,8 +74,8 @@ class TestSearchToolSchema:
     def test_query_is_required(self):
         assert search_tool.parameters["required"] == ["query"]
 
-    def test_ollama_schema_shape(self):
-        schema = search_tool.to_ollama_schema()
+    def test_schema_shape(self):
+        schema = search_tool.to_schema()
         assert schema["type"] == "function"
         assert schema["function"]["name"] == "search_web"
         assert schema["function"]["parameters"] is search_tool.parameters
