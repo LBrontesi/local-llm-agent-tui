@@ -1,0 +1,120 @@
+# deepseek-agent-tui
+
+A local AI agent with a **Textual TUI** built on the **DeepSeek API**. The
+model gets a set of file/shell tools (each edit or shell command is confirmed
+by you before it runs), streams its answer live, and can run in a
+multi-agent loop (planner → editor → reviewer) for code changes.
+
+## Features
+
+- Streaming typewriter answer with live token/s readout in the header
+- Chain-of-thought shown dimmed when thinking is on (choose the effort)
+- Tool-call logs in cyan
+- Colored `diff` + `[y/N]` confirmation modal before any file change
+- Shell commands are proposed, never executed until you press `y`
+- Sandbox: `edit_file`/`copy_file` can only write inside the project root
+- `/code` multi-agent mode: planner → editor → reviewer (with revision rounds)
+- `/plan` plan mode: the planner produces a plan, then `/code on` executes it
+- Slash-command dropdown with live filtering (`/variants`, `/code`, `/plan`,
+  `/new`, `/exit`)
+
+## Requirements
+
+- Python 3.12+
+- A DeepSeek API key
+
+Install dependencies:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+## Usage
+
+```bash
+export DEEPSEEK_API_KEY=sk-...
+python agent_ds_tui.py
+```
+
+Optional environment variables:
+
+| Variable          | Default                  | Purpose                        |
+| ----------------- | ------------------------ | ------------------------------ |
+| `DEEPSEEK_API_KEY`| — (required)            | DeepSeek API key               |
+| `AGENT_EDIT_ROOT` | the working directory    | Sandbox root for file writes   |
+
+### Slash commands
+
+| Command       | Description                                          |
+| ------------- | ---------------------------------------------------- |
+| `/variants`   | Choose the reasoning variant (`off`/`low`/`high`/`max`) |
+| `/code`       | Toggle the planner → editor → reviewer loop          |
+| `/code on`    | Turn code mode on; executes a saved plan if present   |
+| `/plan`       | Toggle plan mode (planner only, stops after the plan) |
+| `/new`        | Start a new session (resets all histories)           |
+| `/exit`       | Quit the application                                 |
+
+### Tools available to the model
+
+| Tool               | Description                                        |
+| ------------------ | -------------------------------------------------- |
+| `get_current_time` | Current local time                                 |
+| `read_file`        | Read a UTF-8 text file                             |
+| `list_files`       | List files in a directory                          |
+| `load_skill`       | Load a Markdown skill from `./skills`              |
+| `edit_file`        | Propose an edit (confirmed by the user, sandboxed) |
+| `copy_file`        | Copy a file into the sandbox (confirmed)           |
+| `run_shell`        | Propose a shell command (confirmed by the user)    |
+| `calculate`        | Safe arithmetic (AST-whitelisted, no `eval` abuse) |
+| `search_web`       | DuckDuckGo web search (no API key needed)          |
+
+## Multi-agent code mode
+
+`/code on` routes every request through three roles, each with its own
+system prompt, tool set and history:
+
+1. **planner** — analyzes the request. If no code change is needed it answers
+   directly; otherwise it produces a step-by-step plan.
+2. **editor** — implements the plan with `edit_file`/`copy_file`/`run_shell`
+   (every change still confirmed by you via modal).
+3. **reviewer** — reads the changes, compares them with the plan and runs the
+   tests. It ends with `APPROVED` or `REVISIONS_NEEDED`; feedback loops back
+   to the editor (up to 2 revision rounds).
+
+`/plan on` runs only the planner, saves the plan, and stops. Turning `/code on`
+afterwards executes the saved plan directly.
+
+## Safety model
+
+- `edit_file` and `copy_file` **never write**: they return an `EditProposal`
+  shown as a colored diff in a modal. The file is written only after `y`.
+- All paths are resolved **before** the sandbox check; `..` cannot escape
+  `EDIT_ROOT`.
+- `run_shell` never executes: it returns a `ShellProposal` shown in a modal.
+  Execution happens only after confirmation.
+- `calculate` parses the expression with `ast` and accepts only a strict
+  whitelist of node types; `eval` runs with empty `__builtins__`.
+- The API key is read from the environment, never hardcoded.
+
+## Project layout
+
+```
+agent_ds_tui.py     Main application: Textual TUI + agent loop (self-contained)
+tool.py             Shared Tool / ToolResult dataclasses
+tools.py            The tools the model can call (file ops, shell, math, notes, skills)
+search.py           DuckDuckGo search tool (HTML parser, no API key)
+skills/             Markdown skills loaded on demand (e.g. code-analysis)
+tests/              pytest suite
+```
+
+## Tests
+
+```bash
+source .venv/bin/activate
+pytest
+```
+
+The test suite repoints the sandbox (`AGENT_EDIT_ROOT`) to a temporary
+directory so your real files are never touched.
