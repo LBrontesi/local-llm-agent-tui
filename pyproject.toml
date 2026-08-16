@@ -1,0 +1,114 @@
+# ============================================================================
+# pyproject.toml — single source of truth for the project (uv edition)
+# ----------------------------------------------------------------------------
+# This file replaces BOTH old config files:
+#   - requirements.txt  (dependency list)  -> now [project.dependencies]
+#   - pytest.ini        (pytest settings)  -> now [tool.pytest.ini_options]
+#
+# KEY DIFFERENCE vs the Poetry branch: this file uses **PEP 621**,
+# the Python-ecosystem-standard [project] table. Poetry uses its own
+# non-standard [tool.poetry] table instead. uv, pip, pip-tools, flit,
+# hatchling... all understand PEP 621 — Poetry's format is Poetry-only.
+#
+# uv commands used with this file:
+#   uv sync        # create/update .venv + install deps (locks if needed)
+#   uv lock        # resolve deps and write uv.lock (exact versions)
+#   uv run pytest  # run a command inside the project's .venv
+# ============================================================================
+
+# ----------------------------------------------------------------------------
+# [project] — PEP 621 standard metadata table
+# ----------------------------------------------------------------------------
+# This is the ecosystem-standard replacement for Poetry's [tool.poetry].
+# Any modern Python toolchain can read it; no tool-specific wrapper needed.
+[project]
+# Project name. uv uses it to name the .venv folder.
+name = "deepseek-agent-tui"
+
+# Version of the project itself (SemVer). Only matters if you publish.
+version = "0.1.0"
+
+# Short description shown by `uv tree`/`uv show` and used in metadata.
+description = "A local AI agent with a Textual TUI built on the DeepSeek API"
+
+# License identifier (SPDX format, matches your LICENSE file).
+license = "MIT"
+
+# Who wrote it.
+authors = [{ name = "LBrontesi" }]
+
+# Point at the existing README so tools can find it.
+readme = "README.md"
+
+# ----------------------------------------------------------------------------
+# requires-python — Python version range this project supports
+# ----------------------------------------------------------------------------
+# Same job as Poetry's "python = ..." key, but in the standard PEP 621 slot.
+# README says Python 3.12+, so uv refuses to sync on anything older.
+requires-python = ">=3.12"
+
+# ----------------------------------------------------------------------------
+# dependencies — the actual runtime dependency list (replaces requirements.txt)
+# ----------------------------------------------------------------------------
+# NOTE (PEP 621): `dependencies` is an *array* of strings like "name>=version".
+# It cannot be written as a `name = "version"` table here — that TOML-table
+# style only exists in Poetry's [tool.poetry.dependencies] (non-standard).
+# [dependency-groups] below, by contrast, is a map-of-arrays, so `dev = [...]`
+# key syntax is correct there.
+#
+# Unlike requirements.txt, uv *resolves* these against each other and freezes
+# the exact versions into uv.lock (commit that file!).
+#
+# Version specifier cheat sheet (PEP 440):
+#   "" / "*"       -> any version (same as old unpinned requirements.txt)
+#   ">=1.2.3"      -> at least 1.2.3 (no upper bound)
+#   ">=1.2.3,<2"   -> explicit range
+#   "~=1.2.3"      -> >=1.2.3 and <1.3.0 (compatible patch releases)
+#   "==1.2.3"      -> exact version only
+dependencies = [
+    "httpx>=0.27",    # HTTP client (DeepSeek API + DuckDuckGo search)
+    "rich>=13.7",     # terminal formatting (colors, tables, diffs)
+    "textual>=0.60",  # the TUI framework that powers agent_ds_tui.py
+]
+
+# ----------------------------------------------------------------------------
+# [dependency-groups] — dev-only dependencies (PEP 735 standard)
+# ----------------------------------------------------------------------------
+# pytest was in requirements.txt too, but it is only needed for DEVELOPMENT
+# (running the test suite), NOT to run the app itself.
+#
+# PEP 735 "dependency-groups" is the ecosystem-standard way to split this
+# (Poetry has its own [tool.poetry.group.dev] — same idea, different format).
+#   uv sync           # installs ALL groups including dev (default)
+#   uv sync --no-dev  # runtime deps only (what a production deploy would use)
+[dependency-groups]
+dev = [
+    "pytest>=8.0",  # test framework
+]
+
+# ----------------------------------------------------------------------------
+# [tool.pytest.ini_options] — pytest settings (moved from pytest.ini)
+# ----------------------------------------------------------------------------
+# pytest reads ini-style options from several places; one of them is the
+# [tool.pytest.ini_options] table inside pyproject.toml. pytest.ini is deleted
+# and everything lives in ONE config file.
+[tool.pytest.ini_options]
+# Ensure the repo root is on sys.path so `tests/` can import `tools`,
+# `tool`, `search`, and `agent_ds_tui`. Same as old pytest.ini's
+# `pythonpath = .` (we keep "tests" explicit so each folder is importable).
+pythonpath = [".", "tests"]
+# Only collect tests inside the tests/ directory.
+testpaths = ["tests"]
+# Do not let pytest collect files inside the home directory / cache.
+addopts = "-q"
+
+# ----------------------------------------------------------------------------
+# NO [build-system] section — and why that's intentional:
+# ----------------------------------------------------------------------------
+# A [build-system] table tells tools "this is a package that can be built
+# and published" (like Poetry's poetry-core or setuptools). This project is
+# just a folder of scripts you run directly (agent_ds_tui.py) — NOT something
+# published to PyPI. Without [build-system], uv treats the project as
+# "virtual" (non-package) and only manages its dependencies + environment.
+# In Poetry we had to opt out explicitly with `package-mode = false`;
+# uv gives us the same behavior implicitly by omitting the table.
