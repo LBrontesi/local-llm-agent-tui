@@ -21,21 +21,29 @@ multi-agent loop (planner → editor → reviewer) for code changes.
 ## Requirements
 
 - Python 3.12+
+- [Poetry](https://python-poetry.org/docs/#installation) (the dependency manager)
 - A DeepSeek API key
 
 Install dependencies:
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+poetry install --with dev   # runtime deps + pytest; `poetry install` alone skips dev
 ```
+
+> **Why Poetry?** Dependencies are declared in `pyproject.toml` and their exact
+> versions are frozen in `poetry.lock` (committed), so every machine installs
+> the same versions. `requirements.txt` is gone — Poetry replaces it entirely.
+>
+> Poetry manages its own virtualenv inside the project (`.venv/`), so you never
+> create/activate one by hand. Two ways to run commands:
+> - `poetry run <cmd>` — run inside the venv without activating it
+> - `poetry shell` — activate the venv once, then plain `pytest` works
 
 ## Usage
 
 ```bash
 export DEEPSEEK_API_KEY=sk-...
-python agent_ds_tui.py
+poetry run python agent_ds_tui.py
 ```
 
 Optional environment variables:
@@ -105,6 +113,8 @@ agent_ds_tui.py     Main application: Textual TUI + agent loop (self-contained)
 tool.py             Shared Tool / ToolResult dataclasses
 tools.py            The tools the model can call (file ops, shell, math, notes, skills)
 search.py           DuckDuckGo search tool (HTML parser, no API key)
+pyproject.toml      Dependencies + pytest config (replaces requirements.txt/pytest.ini)
+poetry.lock         Frozen exact dependency versions (commit this file)
 skills/             Markdown skills loaded on demand (e.g. code-analysis)
 tests/              pytest suite
 ```
@@ -112,8 +122,7 @@ tests/              pytest suite
 ## Tests
 
 ```bash
-source .venv/bin/activate
-pytest
+poetry run pytest
 ```
 
 The test suite repoints the sandbox (`AGENT_EDIT_ROOT`) to a temporary

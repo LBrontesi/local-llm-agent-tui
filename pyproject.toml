@@ -1,0 +1,108 @@
+# ============================================================================
+# pyproject.toml — single source of truth for the project
+# ----------------------------------------------------------------------------
+# This file replaces BOTH old config files:
+#   - requirements.txt  (dependency list)  -> now [tool.poetry.dependencies]
+#   - pytest.ini        (pytest settings)  -> now [tool.pytest.ini_options]
+# The rest of the file is pure Poetry metadata about the project itself.
+#
+# Poetry reads this file when you run:
+#   poetry install     # create venv + install deps (uses poetry.lock if present)
+#   poetry lock        # resolve deps and write poetry.lock (exact versions)
+#   poetry run pytest  # run a command inside the Poetry-managed venv
+#   poetry shell       # activate the Poetry venv (then `pytest` works plainly)
+# ============================================================================
+
+# ----------------------------------------------------------------------------
+# [tool.poetry] — metadata about THIS project (name, version, description...)
+# ----------------------------------------------------------------------------
+[tool.poetry]
+# Project name. Poetry also uses it to name the venv folder.
+name = "deepseek-agent-tui"
+
+# Version of the project itself (SemVer). Only really matters if you publish.
+version = "0.1.0"
+
+# Short description shown by `poetry show` and used in metadata.
+description = "A local AI agent with a Textual TUI built on the DeepSeek API"
+
+# License identifier (SPDX format, matches your LICENSE file).
+license = "MIT"
+
+# Who wrote it. Shown in `poetry show`; irrelevant otherwise.
+authors = ["LBrontesi"]
+
+# Point at the existing README so tools can find it.
+readme = "README.md"
+
+# ----------------------------------------------------------------------------
+# package-mode = false  <-- IMPORTANT, explains a lot:
+# ----------------------------------------------------------------------------
+# By default Poetry assumes your project is a *distributable Python package*
+# (with an __init__.py, importable module, etc.) and requires a build backend
+# to package it. This project is just a folder of scripts you run directly
+# (agent_ds_tui.py), NOT something you publish to PyPI.
+# `package-mode = false` tells Poetry: "don't try to package this project,
+# just manage its dependencies and environment." No build needed.
+package-mode = false
+
+# ----------------------------------------------------------------------------
+# [tool.poetry.dependencies] — the actual dependency list
+# ----------------------------------------------------------------------------
+# This replaces requirements.txt. Each entry is "name = version-constraint".
+# Unlike requirements.txt, Poetry *resolves* these against each other and
+# writes the exact locked versions into poetry.lock (commit that file!).
+#
+# Version constraint cheat sheet:
+#   "*"            -> any version (same as old unpinned requirements.txt)
+#   "^1.2.3"       -> >=1.2.3 and <2.0.0 (compatible releases)
+#   ">=1.2.3,<2"   -> explicit range
+#   "1.2.3"        -> exact version only
+#
+# "python" is special: it's not a dependency, it's the Python version range
+# this project supports (matches README's "Python 3.12+" requirement).
+[tool.poetry.dependencies]
+python = ">=3.12,<4.0"   # README says Python 3.12+; Poetry refuses to install otherwise
+httpx = ">=0.27"         # HTTP client (DeepSeek API + DuckDuckGo search)
+rich = ">=13.7"          # terminal formatting (colors, tables, diffs)
+textual = ">=0.60"       # the TUI framework that powers agent_ds_tui.py
+
+# ----------------------------------------------------------------------------
+# [tool.poetry.group.dev.dependencies] — dev-only dependencies
+# ----------------------------------------------------------------------------
+# pytest was listed in requirements.txt too, but it is only needed for
+# development (running the test suite), NOT to run the app itself.
+# Poetry lets us separate the two:
+#   poetry install          # installs runtime deps ONLY (default: without dev)
+#   poetry install --with dev   # runtime + dev deps (what you want locally)
+# The old way (requirements.txt) could not express this distinction.
+[tool.poetry.group.dev.dependencies]
+pytest = ">=8.0"         # test framework
+
+# ----------------------------------------------------------------------------
+# [tool.pytest.ini_options] — pytest settings (moved from pytest.ini)
+# ----------------------------------------------------------------------------
+# pytest reads ini-style options from several places; one of them is the
+# [tool.pytest.ini_options] table inside pyproject.toml. We delete pytest.ini
+# and keep everything in ONE config file.
+[tool.pytest.ini_options]
+# Ensure the repo root is on sys.path so `tests/` can import `tools`,
+# `tool`, `search`, and `agent_ds_tui`. Same as old pytest.ini's
+# `pythonpath = .` (we keep "tests" explicit so each folder is importable).
+pythonpath = [".", "tests"]
+# Only collect tests inside the tests/ directory.
+testpaths = ["tests"]
+# Do not let pytest collect files inside the home directory / cache.
+addopts = "-q"
+
+# ----------------------------------------------------------------------------
+# [build-system] — required by Poetry, even in package-mode = false
+# ----------------------------------------------------------------------------
+# Poetry does not resolve dependencies by hand-rolling its own parser;
+# it delegates to a *build backend* library. poetry-core is that backend
+# (a lightweight subset of setuptools, maintained by the Poetry team).
+# `build-backend` = which function Poetry calls to build/lock things.
+# This section is boilerplate — you never touch it in practice.
+[build-system]
+requires = ["poetry-core>=2.0.0"]
+build-backend = "poetry.core.masonry.api"
