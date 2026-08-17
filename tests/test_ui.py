@@ -74,6 +74,12 @@ class TestFunctionToSchema:
         assert props["end_line"]["type"] == "integer"
 
 
+class TestCommands:
+    def test_thinking_toggle_is_the_only_thinking_command(self):
+        commands = {command for command, _ in agent_ds_tui.COMMANDS}
+        assert commands == {"/think", "/code", "/plan", "/exit", "/new"}
+
+
 class TestConfirmModalBadge:
     """ConfirmModal._badge_and_stats: badge + stats line per proposal kind."""
 
@@ -104,52 +110,31 @@ class TestConfirmModalBadge:
         assert "sandbox" in stats
 
 
-class TestChatStripsReasoning:
-    """_chat() must never return reasoning_content (CONTEXT_WINDOW.md 2.1).
+class TestChatThinking:
+    """Thinking is displayed but never returned in the history message."""
 
-    The chain-of-thought is only needed for LIVE display: the on_reasoning
-    callback renders it (dimmed "Thinking:"), and DeepSeek's docs say not to
-    pass it back in history — re-sending it would re-upload the entire
-    thinking of every prior turn on each API call. This pins down the strip
-    in _chat() and the belt-and-suspenders pop at the append site in
-    _run_agent_turn().
-    """
-
-    # Canned SSE events: one reasoning chunk, one content chunk, one
-    # finish_reason chunk, then the end-of-stream marker.
     _EVENTS = [
-        'data: {"choices":[{"delta":{"reasoning_content":"Let me think carefully. "}}]}',
-        'data: {"choices":[{"delta":{"content":"Hello there"}}]}',
-        'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}',
-        "data: [DONE]",
+        '{"message":{"role":"assistant","content":"","thinking":"Let me think carefully. "},"done":false}',
+        '{"message":{"role":"assistant","content":"Hello there"},"done":false}',
+        '{"message":{"role":"assistant","content":""},"done":true,"done_reason":"stop"}',
     ]
 
     def _patch_httpx(self, monkeypatch):
-        """Give _chat() a fake API key and a fake httpx.stream call site.
-
-        _chat() reads the module-global `httpx` and calls `httpx.stream(...)`
-        as a context manager, so we swap agent_ds_tui.httpx for a stub module
-        (same pattern as conftest.py's tools.EDIT_ROOT monkeypatch: patch the
-        attribute the code under test reads, never the real httpx module).
-        """
+        """Replace the native Ollama stream with a deterministic fake."""
         import types
 
-        monkeypatch.setattr(agent_ds_tui, "API_KEY", "test-key")
-        # The canned events below are DeepSeek-shaped SSE lines; pin the
-        # provider so the parser takes the DeepSeek branch regardless of the
-        # default (which the qwen-local branch sets to "ollama").
-        monkeypatch.setattr(agent_ds_tui, "PROVIDER", "deepseek")
+        captured = {}
 
         class FakeResponse:
             def raise_for_status(self):
                 return None
 
             def iter_lines(self):
-                yield from TestChatStripsReasoning._EVENTS
+                yield from TestChatThinking._EVENTS
 
         class FakeStream:
             def __init__(self, *args, **kwargs):
-                pass
+                captured["body"] = kwargs["json"]
 
             def __enter__(self):
                 return FakeResponse()
@@ -160,9 +145,10 @@ class TestChatStripsReasoning:
         fake_httpx = types.ModuleType("fake_httpx")
         fake_httpx.stream = FakeStream
         monkeypatch.setattr(agent_ds_tui, "httpx", fake_httpx)
+        return captured
 
     def test_message_has_no_reasoning_content(self, monkeypatch):
-        self._patch_httpx(monkeypatch)
+        captured = self._patch_httpx(monkeypatch)
 
         message, finish_reason = agent_ds_tui._chat(
             [{"role": "user", "content": "hi"}],
@@ -171,13 +157,12 @@ class TestChatStripsReasoning:
             on_reasoning=lambda _: None,
         )
 
-        # The visible answer is assembled exactly as before...
         assert message["content"] == "Hello there"
-        # ...but the chain-of-thought must NOT be in the returned dict: it
-        # would otherwise be appended to history and re-sent next turn.
         assert "reasoning_content" not in message
-        # finish_reason is unaffected by the strip.
         assert finish_reason == "stop"
+        assert captured["body"]["model"] == "qwen3.5:9b"
+        assert captured["body"]["options"] == {"num_ctx": 8192}
+        assert captured["body"]["think"] is False
 
     def test_on_reasoning_callback_still_fires(self, monkeypatch):
         self._patch_httpx(monkeypatch)
@@ -189,13 +174,19 @@ class TestChatStripsReasoning:
             on_reasoning=reasoning_fragments.append,
         )
 
-        # The live "Thinking:" display is preserved: the callback still gets
-        # every reasoning fragment even though the returned dict drops them.
         assert reasoning_fragments == ["Let me think carefully. "]
+
+    def test_thinking_toggle_is_sent_to_ollama(self, monkeypatch):
+        captured = self._patch_httpx(monkeypatch)
+        monkeypatch.setattr(agent_ds_tui, "THINKING_ENABLED", True)
+
+        agent_ds_tui._chat([{"role": "user", "content": "hi"}], [])
+
+        assert captured["body"]["think"] is True
 
 
 class TestChatOllamaNative:
-    """_chat() with PROVIDER="ollama": native NDJSON stream parsing.
+    """_chat() native Ollama NDJSON stream parsing.
 
     Ollama's /api/chat streams bare JSON objects (no "data:" prefix), the CoT
     in `message.thinking`, tool-call arguments as decoded OBJECTS, and the
@@ -212,8 +203,6 @@ class TestChatOllamaNative:
 
     def _patch_httpx(self, monkeypatch):
         import types
-
-        monkeypatch.setattr(agent_ds_tui, "PROVIDER", "ollama")
 
         class FakeResponse:
             def raise_for_status(self):
@@ -259,6 +248,57 @@ class TestChatOllamaNative:
                 "function": {"name": "run_shell", "arguments": '{"command": "ls"}'},
             }
         ]
+
+    def test_tool_arguments_are_objects_in_ollama_request(self, monkeypatch):
+        import types
+
+        captured = {}
+
+        class FakeResponse:
+            def raise_for_status(self):
+                return None
+
+            def iter_lines(self):
+                yield from TestChatOllamaNative._EVENTS
+
+        class FakeStream:
+            def __init__(self, *args, **kwargs):
+                captured["body"] = kwargs["json"]
+
+            def __enter__(self):
+                return FakeResponse()
+
+            def __exit__(self, *exc):
+                return False
+
+        fake_httpx = types.ModuleType("fake_httpx")
+        fake_httpx.stream = FakeStream
+        monkeypatch.setattr(agent_ds_tui, "httpx", fake_httpx)
+
+        history = [
+            {"role": "user", "content": "list files"},
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "c1",
+                    "type": "function",
+                    "function": {
+                        "name": "list_files",
+                        "arguments": '{"path": "."}',
+                    },
+                }],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": "agent_ds_tui.py"},
+        ]
+
+        agent_ds_tui._chat(history, [])
+
+        sent_call = captured["body"]["messages"][1]["tool_calls"][0]
+        assert sent_call["function"]["arguments"] == {"path": "."}
+        # Normalization is only for the provider request; history stays in the
+        # shape consumed by the rest of the agent loop.
+        assert history[1]["tool_calls"][0]["function"]["arguments"] == '{"path": "."}'
 
 
 class TestBuildEditorInput:

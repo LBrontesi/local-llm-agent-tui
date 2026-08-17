@@ -1,14 +1,15 @@
-# deepseek-agent-tui
+# qwen-agent-tui
 
-A local AI agent with a **Textual TUI** built on the **DeepSeek API**. The
-model gets a set of file/shell tools (each edit or shell command is confirmed
-by you before it runs), streams its answer live, and can run in a
+A local AI agent with a **Textual TUI** built on **Ollama** and
+`qwen3.5:9b` Q4_K_M. The model gets a set of file/shell tools (each edit or
+shell command is confirmed by you before it runs), streams its answer live, and
+can run in a
 multi-agent loop (planner → editor → reviewer) for code changes.
 
 ## Features
 
 - Streaming typewriter answer with live token/s readout in the header
-- Chain-of-thought shown dimmed when thinking is on (choose the effort)
+- Chain-of-thought shown dimmed when thinking is on (`/think` toggles it)
 - Tool-call logs in cyan
 - Colored `diff` + `[y/N]` confirmation modal before any file change
 - Shell commands are proposed, never executed until you press `y`
@@ -16,14 +17,14 @@ multi-agent loop (planner → editor → reviewer) for code changes.
 - `/code` multi-agent mode: planner → editor → reviewer (with revision rounds)
 - `/plan` plan mode: the planner produces a plan; in code mode your next
   message executes it (planner skipped)
-- Slash-command dropdown with live filtering (`/variants`, `/code`, `/plan`,
+- Slash-command dropdown with live filtering (`/think`, `/code`, `/plan`,
   `/new`, `/exit`)
 
 ## Requirements
 
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv/getting-started/installation/) (the dependency manager)
-- A DeepSeek API key
+- Ollama running locally at `http://localhost:11434`
 
 Install dependencies:
 
@@ -48,7 +49,6 @@ uv sync   # runtime deps + dev group (pytest) — all installed by default
 ## Usage
 
 ```bash
-export DEEPSEEK_API_KEY=sk-...
 uv run python agent_ds_tui.py
 ```
 
@@ -56,14 +56,13 @@ Optional environment variables:
 
 | Variable          | Default                  | Purpose                        |
 | ----------------- | ------------------------ | ------------------------------ |
-| `DEEPSEEK_API_KEY`| — (required)            | DeepSeek API key               |
 | `AGENT_EDIT_ROOT` | the working directory    | Sandbox root for file writes   |
 
 ### Slash commands
 
 | Command       | Description                                          |
 | ------------- | ---------------------------------------------------- |
-| `/variants`   | Choose the reasoning variant (`off`/`low`/`high`/`max`) |
+| `/think`      | Toggle Qwen thinking mode on or off                    |
 | `/code`       | Toggle the planner → editor → reviewer loop          |
 | `/code on`    | Turn code mode on; a plan saved by plan mode is executed by your next message |
 | `/plan`       | Toggle plan mode (planner only, stops after the plan) |
@@ -123,7 +122,7 @@ editor (the planner is skipped), with your message prepended as an instruction
   whitelist of node types; `eval` runs with empty `__builtins__`.
 - The only tool that writes without confirmation is `save_note` (a low-risk
   append to `EDIT_ROOT/notes.txt`).
-- The API key is read from the environment, never hardcoded.
+- Ollama is accessed locally; no API key is required.
 
 ## Project layout
 

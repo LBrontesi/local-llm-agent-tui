@@ -34,7 +34,7 @@ wheels = [
 ]
 
 [[package]]
-name = "deepseek-agent-tui"
+name = "qwen-agent-tui"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

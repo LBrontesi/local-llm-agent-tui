@@ -23,13 +23,13 @@
 # Any modern Python toolchain can read it; no tool-specific wrapper needed.
 [project]
 # Project name. uv uses it to name the .venv folder.
-name = "deepseek-agent-tui"
+name = "qwen-agent-tui"
 
 # Version of the project itself (SemVer). Only matters if you publish.
 version = "0.1.0"
 
 # Short description shown by `uv tree`/`uv show` and used in metadata.
-description = "A local AI agent with a Textual TUI built on the DeepSeek API"
+description = "A local Qwen agent with a Textual TUI"
 
 # License identifier (SPDX format, matches your LICENSE file).
 license = "MIT"
@@ -66,7 +66,7 @@ requires-python = ">=3.12"
 #   "~=1.2.3"      -> >=1.2.3 and <1.3.0 (compatible patch releases)
 #   "==1.2.3"      -> exact version only
 dependencies = [
-    "httpx>=0.27",    # HTTP client (DeepSeek API + DuckDuckGo search)
+    "httpx>=0.27",    # HTTP client (Ollama + DuckDuckGo search)
     "rich>=13.7",     # terminal formatting (colors, tables, diffs)
     "textual>=0.60",  # the TUI framework that powers agent_ds_tui.py
 ]

@@ -27,7 +27,8 @@ dict's `reasoning_content` is never read again — so drop it **inside `_chat()`
 message.pop("reasoning_content", None)
 ```
 
-Add a comment explaining *why* (DeepSeek docs: don't pass thinking back).
+Add a comment explaining *why*: thinking is for display only and should not be
+sent back in history.
 
 Belt-and-suspenders: also `message.pop("reasoning_content", None)` in
 `_run_agent_turn()` right before `msgs.append(message)` (≈`L1321`), so a
@@ -36,37 +37,33 @@ down (see §4).
 
 **Cost:** ~10 minutes, zero behavior change. **Do this first.**
 
-### 2.2 (Quick win) Set `max_tokens` explicitly per variant
+### 2.2 (Quick win) Set `max_tokens` explicitly for thinking
 
 Add to the request body in `_chat()` (≈`L367-379`):
 
 ```python
 # Reserve a sane output budget; thinking eats into it.
-_MAX_OUTPUT_TOKENS = {
-    "off": 4096,
-    "low": 8192,
-    "high": 16384,
-    "max": 32768,
-}
-body["max_tokens"] = _MAX_OUTPUT_TOKENS.get(REASONING_VARIANT, 8192)
+_MAX_OUTPUT_TOKENS = 8192 if THINKING_ENABLED else 4096
+body["max_tokens"] = _MAX_OUTPUT_TOKENS
 ```
 
 This makes truncation behavior deliberate instead of API-default-accidental.
 Revisit the values once 2.4 gives real usage numbers.
 
-### 2.3 (Quick win) Raise the streaming timeout for reasoning variants
+### 2.3 (Quick win) Raise the streaming timeout for thinking
 
 ```python
-timeout = 300 if REASONING_VARIANT != "off" else 60
+timeout = 300 if THINKING_ENABLED else 60
 ```
 
-Or make it an env var `AGENT_STREAM_TIMEOUT` (default 60 / 300 per variant) —
+Or make it an env var `AGENT_STREAM_TIMEOUT` (default 60 / 300 by thinking
+state) —
 env var is strictly better: users on slow links can raise it without a code
 edit.
 
 ### 2.4 Token accounting
 
-Capture `usage` from the stream. DeepSeek returns a final chunk with usage
+Capture `usage` from the Ollama stream. The final chunk can include usage
 when the request sets `stream_options={"include_usage": True}`. In `_chat()`:
 
 ```python
@@ -209,8 +206,8 @@ to disk, so context survives `/new` and restarts. Low priority.
 | # | Change | Effort | Risk | Status |
 |---|--------|--------|------|--------|
 | 1 | Strip `reasoning_content` from history (2.1) | minutes | none | done |
-| 2 | Set `max_tokens` per variant (2.2) | minutes | none | not done |
-| 3 | Raise timeout for reasoning variants (2.3) | minutes | none | not done |
+| 2 | Set `max_tokens` for thinking (2.2) | minutes | none | not done |
+| 3 | Raise timeout for thinking (2.3) | minutes | none | not done |
 | 4 | Token accounting + header readout (2.4) | ~1h | low | not done |
 | 5 | Sliding-window budget per role (2.5) | ~1h | low | not done |
 | 6 | Cap `read_file`/`load_skill` sizes + kill double injection (2.8) | ~30min | low | half done |

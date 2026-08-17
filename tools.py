@@ -1,4 +1,4 @@
-"""Tools available to the DeepSeek agent.
+"""Tools available to the local Qwen agent.
 
 Each function here becomes a "tool" that the model can call. The harness
 builds the tool definition from the function name, its docstring (as the

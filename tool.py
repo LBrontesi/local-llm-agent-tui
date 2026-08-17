@@ -62,9 +62,9 @@ class Tool:
     requires_confirmation: bool = False
 
     def to_schema(self) -> dict:
-        """Convert the Tool into the JSON schema the DeepSeek API expects.
+        """Convert the Tool into the JSON schema Ollama expects.
 
-        DeepSeek (like OpenAI) wants a dict with this shape:
+        Ollama wants a dict with this shape:
 
             {
                 "type": "function",

@@ -1,4 +1,4 @@
-"""Same agent as agent_ds.py, but with a Textual TUI instead of a terminal loop.
+"""Local Qwen agent with a Textual TUI instead of a terminal loop.
 
 This file is SELF-CONTAINED: it does not import agent_ds.py, so the two files can
 drift independently. It reuses only the same underlying tools (tools.py,
@@ -9,7 +9,7 @@ Why a TUI needs different code:
 - A TUI owns the screen, so we can't just `print()` the streamed tokens. We
   accumulate them and push them into a RichLog widget (pre-rendered line
   strips, so a long conversation doesn't slow down the re-rendering).
-- Textual runs an async event loop. The DeepSeek call (httpx, blocking) must run
+- Textual runs an async event loop. The Ollama call (httpx, blocking) must run
   in a worker THREAD so it doesn't freeze the UI, and it updates the UI via
   `call_from_thread`.
 - The "apply change?" confirmation, which was a plain `input("[y/N]")`, becomes
@@ -17,13 +17,12 @@ Why a TUI needs different code:
 
 Features (full parity with agent_ds.py):
 - streaming typewriter effect for the answer
-- chain-of-thought printed dimmed when thinking is on (/variants selects the reasoning variant)
+- chain-of-thought printed dimmed when thinking is on (/think toggles it)
 - tool-call logs shown in cyan
 - colored diff + [y/N] confirmation for edit_file/copy_file
 - exit/quit commands
 """
 
-import os
 import json
 import difflib
 import re
@@ -65,33 +64,15 @@ from tools import (
 from search import search_tool
 from tool import ToolResult
 
-# Which backend serves the model:
-# - "deepseek": the official API (API key required, has a `thinking` parameter).
-# - "ollama": a local Ollama server (dummy key accepted; thinking is managed
-#   through the model's chat-template "/no_think" directive instead).
-PROVIDER = "ollama"
-
-# The model name used by the backend. DeepSeek: "deepseek-v4-flash" is the
-# fast/cheap V4 model, "deepseek-v4-pro" the higher-quality one. Ollama: the
-# local tag (here: Qwen3.8-27B, UD-Q2_K_XL quant, context 2048, text-only).
-MODEL = "qwen38-q2-text"
-
-# Reasoning variants supported by DeepSeek V4. "off" = thinking disabled; the
-# others enable thinking with the matching reasoning_effort (low/high/max).
-# The current variant is chosen with the /variants command (arrow menu + Enter).
-# With the Ollama backend, "off" sends /no_think and everything else just
-# leaves the model's default thinking on (no effort levels exist locally).
-REASONING_VARIANTS = ["off", "low", "high", "max"]
-REASONING_VARIANT = "off"
-
-# API key read from the environment. We do NOT hardcode secrets in the source.
-# Ollama ignores the key, so any dummy value works; the default keeps the
-# Authorization header well-formed without requiring a real secret.
-API_KEY = os.environ.get("DEEPSEEK_API_KEY", "ollama")
-BASE_URL = "http://localhost:11434/v1/chat/completions"
+# Ollama's `qwen3.5:9b` tag is the Q4_K_M quantization.
+MODEL = "qwen3.5:9b"
+NUM_CTX = 8192
+THINKING_ENABLED = False
+TIMEOUT_BY_THINKING = {False: 60, True: 300}
+BASE_URL = "http://localhost:11434/api/chat"
 
 
-# Map Python type hints to JSON schema types. DeepSeek needs an explicit JSON
+# Map Python type hints to JSON schema types. Ollama needs an explicit JSON
 # schema for every tool; we build it from the function signature + docstring.
 _TYPE_MAP = {
     str: "string",
@@ -118,11 +99,10 @@ def _json_schema_type(annotation) -> str:
 
 
 def _function_to_schema(fn) -> dict:
-    """Build a DeepSeek/OpenAI tool schema from a plain Python function.
+    """Build an Ollama tool schema from a plain Python function.
 
-    DeepSeek (like OpenAI) does NOT introspect Python functions: it wants an
-    EXPLICIT JSON schema for every tool. Here we build that schema from
-    signature + docstring + type hints.
+    Ollama expects an EXPLICIT JSON schema for every tool. Here we build that
+    schema from the signature, docstring and type hints.
 
     - name + docstring       -> "name" + "description"
     - annotated params       -> "properties" (JSON schema)
@@ -163,13 +143,13 @@ def _function_to_schema(fn) -> dict:
 
 # Commands available when typing "/". Each entry is a (command, description)
 # pair: the description is shown next to the command in the dropdown.
-# - /variants: opens the menu to choose the reasoning variant.
+# - /think: toggles model thinking on or off.
 # - /code:     toggles the 3-agent loop (planner/editor/reviewer) on/off.
 # - /plan:     toggles plan mode (planner only, produces a plan and stops).
 # - /exit:     quits the application.
 # - /new:      starts a new session (resetting the conversation).
 COMMANDS = [
-    ("/variants", "choose reasoning variant"),
+    ("/think", "toggle thinking mode"),
     ("/code", "toggle 3-agent loop (planner/editor/reviewer)"),
     ("/plan", "toggle plan mode (planner only)"),
     ("/exit", "quit the agent"),
@@ -355,211 +335,111 @@ for _role, _cfg in AGENT_ROLES.items():
     }
 
 
-def _chat(messages: list, tools: list, on_content=None, on_reasoning=None) -> dict:
-    """Send the conversation to the model, stream the reply, return the message.
+def _ollama_messages(messages: list) -> list:
+    """Copy messages with tool-call arguments in Ollama's required shape.
 
-    `stream: True` makes the backend return a stream of chunks, one fragment
-    per line. We accumulate the fragments into one complete message and return
-    it in the non-streaming shape. The `on_content` / `on_reasoning` callbacks
-    (if provided) receive each text fragment as it arrives, so the TUI can
-    render the typewriter effect without print().
-
-    DeepSeek speaks SSE ("data: {...}" lines) on its /chat/completions
-    endpoint; Ollama's native /api/chat streams one bare JSON object per line
-    and is the only endpoint that honors `think: false` (its OpenAI-compatible
-    layer ignores the flag), so we pick the endpoint and the parser per
-    PROVIDER. The returned message keeps the OpenAI shape either way.
+    The agent loop keeps arguments as JSON strings for its OpenAI-shaped
+    internal history. This model's Ollama template requires those arguments to
+    be decoded objects when the history is sent back to `/api/chat`.
     """
+    normalized = []
+    for message in messages:
+        out_message = dict(message)
+        if out_message.get("role") == "assistant" and out_message.get("tool_calls"):
+            out_calls = []
+            for call in out_message["tool_calls"]:
+                out_call = dict(call)
+                function = dict(out_call.get("function") or {})
+                arguments = function.get("arguments")
+                if isinstance(arguments, str):
+                    try:
+                        arguments = json.loads(arguments)
+                    except json.JSONDecodeError:
+                        arguments = {}
+                if not isinstance(arguments, dict):
+                    arguments = {}
+                function["arguments"] = arguments
+                out_call["function"] = function
+                out_calls.append(out_call)
+            out_message["tool_calls"] = out_calls
+        normalized.append(out_message)
+    return normalized
+
+
+def _chat(messages: list, tools: list, on_content=None, on_reasoning=None) -> dict:
+    """Send the conversation to Ollama, stream the reply, and return it."""
     body = {
         "model": MODEL,
-        "messages": messages,
+        "messages": _ollama_messages(messages),
         "tools": tools,
         "stream": True,
+        "think": THINKING_ENABLED,
+        "options": {"num_ctx": NUM_CTX},
     }
-    if PROVIDER == "deepseek":
-        url = BASE_URL
-        # The `thinking` parameter turns the chain-of-thought on/off based on
-        # the current reasoning variant: "off" disables it, the others
-        # (low/high/max) enable it with the matching reasoning_effort. The
-        # model returns its reasoning in the `reasoning_content` field when
-        # thinking is active.
-        if REASONING_VARIANT == "off":
-            body["thinking"] = {"type": "disabled"}
-        else:
-            body["thinking"] = {"type": "enabled"}
-            body["reasoning_effort"] = REASONING_VARIANT
-    else:
-        # Ollama native endpoint: `think: false` disables the chain-of-thought
-        # (the local quant is slow enough without it); the other variants just
-        # leave the default thinking on.
-        url = BASE_URL.replace("/v1/chat/completions", "/api/chat")
-        if REASONING_VARIANT == "off":
-            body["think"] = False
 
-    # Accumulators for the streamed fragments:
-    content_parts = []      # text of the visible answer, joined at the end
-    reasoning_parts = []    # chain-of-thought (thinking mode only)
-    tool_calls = {}         # tool calls, buffered by "index"
-    finish_reason = ""      # WHY the stream ended (e.g. "stop" or "length")
-    # tool_calls is a dict keyed by index: a single reply can contain several
-    # tool calls, and the arguments arrive in MULTIPLE chunks (name in one,
-    # arguments split across others). We merge them by index and reassemble
-    # them when the stream ends.
+    # Accumulators for streamed answer and tool-call fragments.
+    content_parts = []
+    tool_calls = {}
+    finish_reason = ""
 
-    # `httpx.stream` opens the connection without buffering the whole body, so
-    # we read the reply line by line as it is generated. The `with` block
-    # guarantees the connection is closed when reading ends.
     with httpx.stream(
         "POST",
-        url,
-        headers={
-            "Authorization": f"Bearer {API_KEY}",
-            "Content-Type": "application/json",
-        },
+        BASE_URL,
+        headers={"Content-Type": "application/json"},
         json=body,
-        timeout=60,
+        timeout=TIMEOUT_BY_THINKING[THINKING_ENABLED],
     ) as response:
-        # 4xx/5xx (bad key, rate limit, server errors...) -> raise an error with
-        # the API's message instead of parsing garbage.
         response.raise_for_status()
 
         for line in response.iter_lines():
-            if PROVIDER == "deepseek":
-                # Each event is a "data: {...}" line; empty lines and
-                # "data: [DONE]" (the end-of-stream marker) are skipped.
-                if not line.startswith("data:"):
-                    continue
-                payload = line[len("data:"):].strip()
-                if payload == "[DONE]":
-                    break
-            else:
-                # Ollama native stream: one bare JSON object per line.
-                payload = line
-                if not payload.strip():
-                    continue
-
+            if not line.strip():
+                continue
             try:
-                chunk = json.loads(payload)
+                chunk = json.loads(line)
             except json.JSONDecodeError:
                 continue
 
-            if PROVIDER == "deepseek":
-                delta = chunk["choices"][0].get("delta") or {}
+            msg = chunk.get("message") or {}
+            if msg.get("content"):
+                content_parts.append(msg["content"])
+                if on_content:
+                    on_content(msg["content"])
 
-                # --- Answer text ------------------------------------------
-                # `delta.content` is a fragment: we store it and pass it to
-                # the callback (if present) for the typewriter effect.
-                if delta.get("content"):
-                    content_parts.append(delta["content"])
-                    if on_content:
-                        on_content(delta["content"])
+            if msg.get("thinking"):
+                if on_reasoning:
+                    on_reasoning(msg["thinking"])
 
-                # --- Chain-of-thought (thinking mode only) ----------------
-                reasoning_frag = delta.get("reasoning_content") or delta.get("reasoning")
-                if reasoning_frag:
-                    reasoning_parts.append(reasoning_frag)
-                    if on_reasoning:
-                        on_reasoning(reasoning_frag)
+            # Ollama returns tool-call arguments as objects. Re-encode them so
+            # the agent loop can keep its existing OpenAI-shaped history.
+            for tc in msg.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                idx = fn.get("index", 0)
+                entry = tool_calls.setdefault(
+                    idx,
+                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                )
+                if tc.get("id"):
+                    entry["id"] = tc["id"]
+                if fn.get("name"):
+                    entry["function"]["name"] += fn["name"]
+                args = fn.get("arguments")
+                if args is not None:
+                    if isinstance(args, str):
+                        entry["function"]["arguments"] += args
+                    else:
+                        entry["function"]["arguments"] += json.dumps(args, ensure_ascii=False)
 
-                # --- Tool calls -------------------------------------------
-                # A tool call arrives in fragments: the first chunk carries
-                # `id` and `function.name`, the following ones pieces of
-                # `arguments`. We merge them by `index` so multiple calls stay
-                # separate.
-                for tc in delta.get("tool_calls") or []:
-                    idx = tc.get("index", 0)
-                    entry = tool_calls.setdefault(
-                        idx,
-                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-                    )
-                    if tc.get("id"):
-                        entry["id"] = tc["id"]
-                    if tc.get("type"):
-                        entry["type"] = tc["type"]
-                    fn = tc.get("function") or {}
-                    if fn.get("name"):
-                        entry["function"]["name"] += fn["name"]
-                    if fn.get("arguments"):
-                        entry["function"]["arguments"] += fn["arguments"]
+            if chunk.get("done"):
+                finish_reason = chunk.get("done_reason") or "stop"
 
-                # --- End-of-stream reason --------------------------------
-                # The FINAL chunk carries finish_reason: "stop" = normal end,
-                # "length" = the output hit the max-token limit and was
-                # TRUNCATED (typical with reasoning=max, where the
-                # chain-of-thought can eat the whole output budget before the
-                # answer starts). We keep it so the caller can warn the user
-                # instead of ending silently.
-                if chunk["choices"][0].get("finish_reason"):
-                    finish_reason = chunk["choices"][0]["finish_reason"]
-            else:
-                msg = chunk.get("message") or {}
-
-                # --- Answer text ------------------------------------------
-                if msg.get("content"):
-                    content_parts.append(msg["content"])
-                    if on_content:
-                        on_content(msg["content"])
-
-                # --- Chain-of-thought -------------------------------------
-                # Ollama streams the CoT in `message.thinking` (one fragment
-                # per token).
-                if msg.get("thinking"):
-                    reasoning_parts.append(msg["thinking"])
-                    if on_reasoning:
-                        on_reasoning(msg["thinking"])
-
-                # --- Tool calls -------------------------------------------
-                # Ollama sends each tool call as {id, function: {index, name,
-                # arguments}}. `arguments` is already a decoded OBJECT (not a
-                # JSON string), so we re-encode it to keep the OpenAI contract
-                # used by the caller.
-                for tc in msg.get("tool_calls") or []:
-                    fn = tc.get("function") or {}
-                    idx = fn.get("index", 0)
-                    entry = tool_calls.setdefault(
-                        idx,
-                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-                    )
-                    if tc.get("id"):
-                        entry["id"] = tc["id"]
-                    if fn.get("name"):
-                        entry["function"]["name"] += fn["name"]
-                    args = fn.get("arguments")
-                    if args is not None:
-                        if isinstance(args, str):
-                            entry["function"]["arguments"] += args
-                        else:
-                            entry["function"]["arguments"] += json.dumps(args, ensure_ascii=False)
-
-                # --- End-of-stream reason --------------------------------
-                # The chunk with `done: true` carries `done_reason`.
-                if chunk.get("done"):
-                    finish_reason = chunk.get("done_reason") or "stop"
-
-    # Reassemble the fragments into the SAME shape the non-streaming API would
-    # return (`choices[0].message`), so the rest of the loop doesn't change.
-    # NOTE: finish_reason is NOT stored inside the message dict, because that
-    # dict is appended to the history and re-sent to the API on later turns —
-    # extra fields there could be rejected. The caller reads it from here only.
-    # For the same reason, reasoning_content is stripped below: it's only
-    # needed for live display (the on_reasoning callback already rendered it),
-    # and the provider docs recommend NOT sending it back in history (at
-    # reasoning=max one chain-of-thought can be tens of thousands of tokens).
+    # Keep thinking text for live display only. It must not be sent back in
+    # history on the next turn.
     message = {
         "role": "assistant",
         "content": "".join(content_parts),
-        "reasoning_content": "".join(reasoning_parts),
     }
     if tool_calls:
-        # Restore the original order (by sorting on index).
         message["tool_calls"] = [tool_calls[i] for i in sorted(tool_calls)]
-
-    # Strip the chain-of-thought before the message can reach history: it's
-    # only needed for live display (the on_reasoning callback already rendered
-    # it), and the provider docs recommend NOT sending reasoning_content back
-    # in history (at reasoning=max one chain-of-thought can be tens of
-    # thousands of tokens).
-    message.pop("reasoning_content", None)
 
     return message, finish_reason
 
@@ -785,7 +665,7 @@ class AgentApp(App):
 
     def compose(self) -> ComposeResult:
         # compose() defines the interface STRUCTURE, top to bottom:
-        #   Header    -> top bar (title, clock, reasoning status)
+        #   Header    -> top bar (title, clock, thinking status)
         #   RichLog   -> scrollable log holding the WHOLE conversation: text
         #                streams inline, right after the last message, and the
         #                log auto-scrolls downward.
@@ -801,7 +681,7 @@ class AgentApp(App):
     def on_mount(self) -> None:
         # on_mount runs once, when the app is ready: we set the title and
         # subtitle (thinking status) and the empty conversation text.
-        self.title = f"DeepSeek agent ({MODEL})"
+        self.title = f"Qwen agent ({MODEL})"
         # Model content is appended to the stream buffer as rich.text.Text with
         # an explicit style (never a markup STRING), so literal [ ] in the
         # model's text can never be mis-parsed as markup tags (the color-leak
@@ -826,9 +706,6 @@ class AgentApp(App):
         self._stream_t0 = None
         self._stream_chars = 0
         self._last_status_update = 0.0
-        # Dropdown menu mode: "commands" (the "/" command list) or "variants"
-        # (the reasoning-variant list opened by /variants).
-        self._menu_mode = "commands"
         # Two MUTUALLY EXCLUSIVE toggles, both OFF by default (the base is chat):
         #   - code_mode:  when ON, every request goes through the multi-agent
         #                 cycle planner -> editor -> reviewer;
@@ -848,15 +725,10 @@ class AgentApp(App):
         # keeps its OWN context (own system message + own tools), so prompts stay
         # small.
         self._role_messages = {role: [dict(ROLE_SYSTEM[role])] for role in AGENT_ROLES}
-        # Set the reasoning-variant signal (subtitle + input placeholder).
-        self._update_reasoning_signal()
-        if not API_KEY:
-            # Without a key we can't call the API: flag it in red.
-            self._log("[red]DEEPSEEK_API_KEY not set. Export it before starting.[/red]")
-            return
-        self._log("[bold #7fae7f]DeepSeek agent ready[/bold #7fae7f]")
-        self._log(f"[dim]Model: {MODEL} · reasoning: {REASONING_VARIANT}[/dim]")
-        self._log("[dim]Commands: /variants (reasoning) · /new (new session) · /exit (quit)[/dim]")
+        self._update_thinking_signal()
+        self._log("[bold #7fae7f]Qwen agent ready[/bold #7fae7f]")
+        self._log(f"[dim]Model: {MODEL} · thinking: {self._thinking_status()}[/dim]")
+        self._log("[dim]Commands: /think (toggle thinking) · /new (new session) · /exit (quit)[/dim]")
         # Put focus on the input row: the user can type right away.
         self.query_one("#input", Input).focus()
 
@@ -922,9 +794,12 @@ class AgentApp(App):
         log._line_cache.clear()
         log.write(self._stream_text, scroll_end=True)
 
+    def _thinking_status(self) -> str:
+        return "ON" if THINKING_ENABLED else "OFF"
+
     def _update_stream_status(self) -> None:
         # Live speed readout in the header subtitle while streaming (● = model
-        # is generating): "reasoning: off · ● 43 tk/s · 12s". Throttled to ~4 Hz
+        # is generating): "thinking: OFF · ● 43 tk/s · 12s". Throttled to ~4 Hz
         # so the Header doesn't re-render on every fragment. Tokens are
         # estimated as chars/4 (standard approximation).
         if self._stream_t0 is None:
@@ -935,7 +810,7 @@ class AgentApp(App):
         self._last_status_update = now
         elapsed = now - self._stream_t0
         rate = (self._stream_chars / 4) / max(elapsed, 0.25)
-        self.sub_title = f"reasoning: {REASONING_VARIANT} · ● {rate:.0f} tk/s · {elapsed:.0f}s"
+        self.sub_title = f"thinking: {self._thinking_status()} · ● {rate:.0f} tk/s · {elapsed:.0f}s"
 
     def _force_render(self) -> None:
         # Render the streaming line immediately (used at turn boundaries, e.g.
@@ -995,7 +870,7 @@ class AgentApp(App):
             # rate would be absurd (e.g. 148252 tk/s). 0.25s is also the
             # throttle window used by _update_stream_status, so this matches it.
             rate = (self._stream_chars / 4) / max(elapsed, 0.25)
-            self.sub_title = f"reasoning: {REASONING_VARIANT} · {rate:.0f} tk/s · {elapsed:.0f}s"
+            self.sub_title = f"thinking: {self._thinking_status()} · {rate:.0f} tk/s · {elapsed:.0f}s"
             self._stream_t0 = None
             self._stream_chars = 0
             self._last_status_update = 0.0
@@ -1013,16 +888,11 @@ class AgentApp(App):
         text = event.value.strip()
         menu = self.query_one("#command-menu", OptionList)
 
-        # If a menu is open, Enter ACTIVATES the highlighted option instead of
-        # sending the text as a message. The behavior depends on the menu mode:
-        #  - "variants": apply the chosen reasoning variant;
-        #  - "commands": run the highlighted "/" command (e.g. /exit, /new).
+        # If a menu is open, Enter activates the highlighted command instead of
+        # sending the text as a message.
         if menu.display and menu.option_count > 0:
             option = menu.get_option_at_index(menu.highlighted)
-            if self._menu_mode == "variants":
-                self._apply_variant(option.id)
-            else:
-                self._activate_command(option.id)
+            self._activate_command(option.id)
             return
 
         event.input.value = ""
@@ -1054,8 +924,8 @@ class AgentApp(App):
         if t in {"/plan", "/plan on", "/plan off"}:
             self._toggle_plan(t)
             return True
-        if t == "/variants":
-            self._open_variants_menu()
+        if t == "/think":
+            self._toggle_thinking()
             return True
         if t == "/new":
             self._new_session()
@@ -1074,7 +944,7 @@ class AgentApp(App):
         if self._code_mode and self._plan_mode:
             self._plan_mode = False
             self._log("[dim]Plan mode: OFF[/dim]")
-        self._update_reasoning_signal()
+        self._update_thinking_signal()
         state = "ON" if self._code_mode else "OFF"
         self._log(f"[dim]Code mode (3-agent loop): {state}[/dim]")
 
@@ -1100,9 +970,15 @@ class AgentApp(App):
         if self._plan_mode and self._code_mode:
             self._code_mode = False
             self._log("[dim]Code mode (3-agent loop): OFF[/dim]")
-        self._update_reasoning_signal()
+        self._update_thinking_signal()
         state = "ON" if self._plan_mode else "OFF"
         self._log(f"[dim]Plan mode: {state}[/dim]")
+
+    def _toggle_thinking(self) -> None:
+        global THINKING_ENABLED
+        THINKING_ENABLED = not THINKING_ENABLED
+        self._update_thinking_signal()
+        self._log(f"[dim]Thinking: {self._thinking_status()}[/dim]")
 
     def _activate_command(self, command: str) -> None:
         # Activates the command chosen from the command menu: clears the input
@@ -1116,52 +992,10 @@ class AgentApp(App):
         inp.focus()
         self._execute_command(command)
 
-    # --- Reasoning variant menu ---------------------------------------------
-    #
-    # /variants opens a dropdown menu with REASONING_VARIANTS. It's selected with
-    # the up/down arrows and Enter, reusing the same OptionList as the commands.
-
-    def _open_variants_menu(self) -> None:
-        # Populates the menu with the variants and switches to "variants" mode.
-        menu = self.query_one("#command-menu", OptionList)
-        inp = self.query_one("#input", Input)
-        self._suppress_menu = True
-        inp.value = ""
-        self._menu_mode = "variants"
-        menu.clear_options()
-        # The option id is the variant name; the current one is marked.
-        menu.add_options([
-            Option(
-                f"{v}  [dim]{'— current' if v == REASONING_VARIANT else ''}[/dim]",
-                id=v,
-            )
-            for v in REASONING_VARIANTS
-        ])
-        menu.display = True
-        # Highlight the currently active variant.
-        menu.highlighted = REASONING_VARIANTS.index(REASONING_VARIANT)
-        inp.focus()
-
-    def _apply_variant(self, variant: str) -> None:
-        # Applies the chosen variant: updates the module-level variable (read by
-        # _chat), hides the menu, returns to "commands" mode and updates the
-        # visual signals.
-        global REASONING_VARIANT
-        REASONING_VARIANT = variant
-        self._menu_mode = "commands"
-        self._suppress_menu = True
-        inp = self.query_one("#input", Input)
-        inp.value = ""
-        self.query_one("#command-menu", OptionList).display = False
-        inp.focus()
-        self._update_reasoning_signal()
-        self._log(f"[dim]Reasoning: {REASONING_VARIANT}[/dim]")
-
     def on_key(self, event) -> None:
         # Key handling when a dropdown menu is open:
         # - up/down arrows move the highlight in the list;
-        # - ESC closes the menu (and restores "commands" mode if the variants
-        #   menu was open).
+        # - ESC closes the menu.
         menu = self.query_one("#command-menu", OptionList)
         if not menu.display:
             return
@@ -1173,27 +1007,19 @@ class AgentApp(App):
             event.stop()
         elif event.key == "escape":
             menu.display = False
-            self._menu_mode = "commands"
             event.stop()
 
-    def _update_reasoning_signal(self) -> None:
-        # Signals the reasoning variant AND the agent mode in TWO places: in the
-        # top subtitle and in the input placeholder, so both are always visible
-        # while typing. The mode is derived from the two toggles, which are
-        # mutually exclusive (turning one ON turns the other OFF), and the
-        # base is chat when both are off.
+    def _update_thinking_signal(self) -> None:
+        # Show thinking state and agent mode in the header and input placeholder.
         if self._plan_mode:
             mode = "plan"
         elif self._code_mode:
             mode = "code"
         else:
             mode = "chat"
-        self.sub_title = f"reasoning: {REASONING_VARIANT} | mode: {mode}"
+        self.sub_title = f"thinking: {self._thinking_status()} | mode: {mode}"
         inp = self.query_one("#input", Input)
-        if REASONING_VARIANT == "off":
-            inp.placeholder = "Type a message or / for commands"
-        else:
-            inp.placeholder = f"reasoning {REASONING_VARIANT} — type or /variants to change it"
+        inp.placeholder = "Type a message or /think to toggle thinking"
 
     def _new_session(self) -> None:
         # /new resets the conversation: back to just the system message, and
@@ -1218,12 +1044,6 @@ class AgentApp(App):
         """Show/hide the command menu based on the current input value."""
         menu = self.query_one("#command-menu", OptionList)
         value = event.value
-
-        # In "variants" mode the variants menu is already open and must NOT be
-        # re-filtered based on what the user types: ignore the input change (the
-        # variants are chosen only with arrows + Enter).
-        if self._menu_mode == "variants":
-            return
 
         # If we're filling the row from a menu selection, don't re-show the
         # dropdown (avoids the loop: select -> value -> changed).
@@ -1257,17 +1077,13 @@ class AgentApp(App):
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         # Fires when the user CLICKS a menu entry with the mouse (with the
-        # keyboard the activation goes through on_input_submitted). The behavior
-        # depends on the mode: variants -> apply; commands -> run.
-        if self._menu_mode == "variants":
-            self._apply_variant(event.option.id)
-        else:
-            self._activate_command(event.option.id)
+        # keyboard the activation goes through on_input_submitted).
+        self._activate_command(event.option.id)
 
     # --- The agent turn (runs in a worker thread) --------------------------
     #
     # WHY A SEPARATE THREAD?
-    # Textual runs on an async event loop: if we called the DeepSeek API
+    # Textual runs on an async event loop: if we called Ollama
     # (httpx, BLOCKING) directly on the event loop, the whole UI would freeze
     # for the entire duration of the request. `@work(thread=True)` runs run_turn
     # in a worker thread: the UI stays responsive, and the thread updates the
@@ -1439,7 +1255,10 @@ class AgentApp(App):
                     on_reasoning=lambda chunk: self.call_from_thread(self._log_reasoning, chunk),
                 )
             except httpx.HTTPError as error:
-                self.call_from_thread(self._log, f"[red]API error: {error}[/red]")
+                hint = ""
+                if isinstance(error, httpx.TimeoutException) and THINKING_ENABLED:
+                    hint = " - thinking may still be in progress; try /think to disable it"
+                self.call_from_thread(self._log, f"[red]API error: {error}{hint}[/red]")
                 break
 
             # Move whatever was streamed (partial answer or chain-of-thought)
@@ -1455,7 +1274,7 @@ class AgentApp(App):
 
             if not tool_calls:
                 # If the stream was TRUNCATED by the max-token limit (typical
-                # with reasoning=max: the chain-of-thought eats the whole output
+                # with thinking enabled: chain-of-thought can eat the whole output
                 # budget and the visible answer never arrives), warn the user
                 # instead of ending silently — that's the "text stops with
                 # thinking mode" symptom.
@@ -1463,7 +1282,7 @@ class AgentApp(App):
                     self.call_from_thread(
                         self._log,
                         "[yellow]Response truncated: the model ran out of token budget "
-                        "during reasoning. Try /variants with a lower reasoning effort.[/yellow]",
+                        "during thinking. Try /think to disable it.[/yellow]",
                     )
                 # Capture the final text (used for handoffs and markers), then
                 # end this role's turn.
@@ -1475,8 +1294,7 @@ class AgentApp(App):
                 tool_name = tool_call["function"]["name"]
                 raw_arguments = tool_call["function"].get("arguments", "{}")
 
-                # DeepSeek returns arguments as a JSON STRING: we parse them
-                # ourselves.
+                # The agent history stores tool arguments as JSON strings.
                 try:
                     arguments = json.loads(raw_arguments)
                 except json.JSONDecodeError:
