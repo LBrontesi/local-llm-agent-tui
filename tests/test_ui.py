@@ -135,6 +135,10 @@ class TestChatStripsReasoning:
         import types
 
         monkeypatch.setattr(agent_ds_tui, "API_KEY", "test-key")
+        # The canned events below are DeepSeek-shaped SSE lines; pin the
+        # provider so the parser takes the DeepSeek branch regardless of the
+        # default (which the qwen-local branch sets to "ollama").
+        monkeypatch.setattr(agent_ds_tui, "PROVIDER", "deepseek")
 
         class FakeResponse:
             def raise_for_status(self):
@@ -188,6 +192,73 @@ class TestChatStripsReasoning:
         # The live "Thinking:" display is preserved: the callback still gets
         # every reasoning fragment even though the returned dict drops them.
         assert reasoning_fragments == ["Let me think carefully. "]
+
+
+class TestChatOllamaNative:
+    """_chat() with PROVIDER="ollama": native NDJSON stream parsing.
+
+    Ollama's /api/chat streams bare JSON objects (no "data:" prefix), the CoT
+    in `message.thinking`, tool-call arguments as decoded OBJECTS, and the
+    end-of-stream flag as `done` + `done_reason`. The returned message must
+    still use the OpenAI shape so the rest of the TUI doesn't change.
+    """
+
+    _EVENTS = [
+        '{"message":{"role":"assistant","content":"","thinking":"Plan first. "},"done":false}',
+        '{"message":{"role":"assistant","content":"Hello "},"done":false}',
+        '{"message":{"role":"assistant","content":"there","tool_calls":[{"id":"c1","function":{"index":0,"name":"run_shell","arguments":{"command":"ls"}}}]},"done":false}',
+        '{"message":{"role":"assistant","content":""},"done":true,"done_reason":"stop"}',
+    ]
+
+    def _patch_httpx(self, monkeypatch):
+        import types
+
+        monkeypatch.setattr(agent_ds_tui, "PROVIDER", "ollama")
+
+        class FakeResponse:
+            def raise_for_status(self):
+                return None
+
+            def iter_lines(self):
+                yield from TestChatOllamaNative._EVENTS
+
+        class FakeStream:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return FakeResponse()
+
+            def __exit__(self, *exc):
+                return False
+
+        fake_httpx = types.ModuleType("fake_httpx")
+        fake_httpx.stream = FakeStream
+        monkeypatch.setattr(agent_ds_tui, "httpx", fake_httpx)
+
+    def test_native_stream_parsed_to_openai_shape(self, monkeypatch):
+        self._patch_httpx(monkeypatch)
+        reasoning = []
+
+        message, finish_reason = agent_ds_tui._chat(
+            [{"role": "user", "content": "hi"}],
+            [],
+            on_reasoning=reasoning.append,
+        )
+
+        assert message["content"] == "Hello there"
+        assert "reasoning_content" not in message
+        assert reasoning == ["Plan first. "]
+        assert finish_reason == "stop"
+        # Tool-call arguments arrive as a decoded object and must be re-encoded
+        # as a JSON string to keep the OpenAI contract the caller expects.
+        assert message["tool_calls"] == [
+            {
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "run_shell", "arguments": '{"command": "ls"}'},
+            }
+        ]
 
 
 class TestBuildEditorInput:

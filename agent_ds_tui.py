@@ -65,19 +65,30 @@ from tools import (
 from search import search_tool
 from tool import ToolResult
 
-# The model name used by DeepSeek. "deepseek-v4-flash" is the fast/cheap V4
-# model; "deepseek-v4-pro" is the higher-quality (more expensive) one.
-MODEL = "deepseek-v4-flash"
+# Which backend serves the model:
+# - "deepseek": the official API (API key required, has a `thinking` parameter).
+# - "ollama": a local Ollama server (dummy key accepted; thinking is managed
+#   through the model's chat-template "/no_think" directive instead).
+PROVIDER = "ollama"
+
+# The model name used by the backend. DeepSeek: "deepseek-v4-flash" is the
+# fast/cheap V4 model, "deepseek-v4-pro" the higher-quality one. Ollama: the
+# local tag (here: Qwen3.8-27B, UD-Q2_K_XL quant, context 2048, text-only).
+MODEL = "qwen38-q2-text"
 
 # Reasoning variants supported by DeepSeek V4. "off" = thinking disabled; the
 # others enable thinking with the matching reasoning_effort (low/high/max).
 # The current variant is chosen with the /variants command (arrow menu + Enter).
+# With the Ollama backend, "off" sends /no_think and everything else just
+# leaves the model's default thinking on (no effort levels exist locally).
 REASONING_VARIANTS = ["off", "low", "high", "max"]
 REASONING_VARIANT = "off"
 
 # API key read from the environment. We do NOT hardcode secrets in the source.
-API_KEY = os.environ.get("DEEPSEEK_API_KEY")
-BASE_URL = "https://api.deepseek.com/chat/completions"
+# Ollama ignores the key, so any dummy value works; the default keeps the
+# Authorization header well-formed without requiring a real secret.
+API_KEY = os.environ.get("DEEPSEEK_API_KEY", "ollama")
+BASE_URL = "http://localhost:11434/v1/chat/completions"
 
 
 # Map Python type hints to JSON schema types. DeepSeek needs an explicit JSON
@@ -345,13 +356,19 @@ for _role, _cfg in AGENT_ROLES.items():
 
 
 def _chat(messages: list, tools: list, on_content=None, on_reasoning=None) -> dict:
-    """Send the conversation to DeepSeek, stream the reply, return the message.
+    """Send the conversation to the model, stream the reply, return the message.
 
-    `stream: True` makes DeepSeek return a stream of "chunks" (SSE lines), one
-    fragment per line. We accumulate the fragments into one complete message and
-    return it in the non-streaming shape. The `on_content` / `on_reasoning`
-    callbacks (if provided) receive each text fragment as it arrives, so the TUI
-    can render the typewriter effect without print().
+    `stream: True` makes the backend return a stream of chunks, one fragment
+    per line. We accumulate the fragments into one complete message and return
+    it in the non-streaming shape. The `on_content` / `on_reasoning` callbacks
+    (if provided) receive each text fragment as it arrives, so the TUI can
+    render the typewriter effect without print().
+
+    DeepSeek speaks SSE ("data: {...}" lines) on its /chat/completions
+    endpoint; Ollama's native /api/chat streams one bare JSON object per line
+    and is the only endpoint that honors `think: false` (its OpenAI-compatible
+    layer ignores the flag), so we pick the endpoint and the parser per
+    PROVIDER. The returned message keeps the OpenAI shape either way.
     """
     body = {
         "model": MODEL,
@@ -359,15 +376,25 @@ def _chat(messages: list, tools: list, on_content=None, on_reasoning=None) -> di
         "tools": tools,
         "stream": True,
     }
-    # The `thinking` parameter turns the chain-of-thought on/off based on the
-    # current reasoning variant: "off" disables it, the others (low/high/max)
-    # enable it with the matching reasoning_effort. The model returns its
-    # reasoning in the `reasoning_content` field when thinking is active.
-    if REASONING_VARIANT == "off":
-        body["thinking"] = {"type": "disabled"}
+    if PROVIDER == "deepseek":
+        url = BASE_URL
+        # The `thinking` parameter turns the chain-of-thought on/off based on
+        # the current reasoning variant: "off" disables it, the others
+        # (low/high/max) enable it with the matching reasoning_effort. The
+        # model returns its reasoning in the `reasoning_content` field when
+        # thinking is active.
+        if REASONING_VARIANT == "off":
+            body["thinking"] = {"type": "disabled"}
+        else:
+            body["thinking"] = {"type": "enabled"}
+            body["reasoning_effort"] = REASONING_VARIANT
     else:
-        body["thinking"] = {"type": "enabled"}
-        body["reasoning_effort"] = REASONING_VARIANT
+        # Ollama native endpoint: `think: false` disables the chain-of-thought
+        # (the local quant is slow enough without it); the other variants just
+        # leave the default thinking on.
+        url = BASE_URL.replace("/v1/chat/completions", "/api/chat")
+        if REASONING_VARIANT == "off":
+            body["think"] = False
 
     # Accumulators for the streamed fragments:
     content_parts = []      # text of the visible answer, joined at the end
@@ -384,7 +411,7 @@ def _chat(messages: list, tools: list, on_content=None, on_reasoning=None) -> di
     # guarantees the connection is closed when reading ends.
     with httpx.stream(
         "POST",
-        BASE_URL,
+        url,
         headers={
             "Authorization": f"Bearer {API_KEY}",
             "Content-Type": "application/json",
@@ -397,64 +424,117 @@ def _chat(messages: list, tools: list, on_content=None, on_reasoning=None) -> di
         response.raise_for_status()
 
         for line in response.iter_lines():
-            # Each event is a "data: {...}" line; empty lines and "data: [DONE]"
-            # (the end-of-stream marker) are skipped.
-            if not line.startswith("data:"):
-                continue
-            payload = line[len("data:"):].strip()
-            if payload == "[DONE]":
-                break
+            if PROVIDER == "deepseek":
+                # Each event is a "data: {...}" line; empty lines and
+                # "data: [DONE]" (the end-of-stream marker) are skipped.
+                if not line.startswith("data:"):
+                    continue
+                payload = line[len("data:"):].strip()
+                if payload == "[DONE]":
+                    break
+            else:
+                # Ollama native stream: one bare JSON object per line.
+                payload = line
+                if not payload.strip():
+                    continue
 
-            # Each "data:" payload is a JSON object with a `delta` field.
             try:
                 chunk = json.loads(payload)
             except json.JSONDecodeError:
                 continue
 
-            delta = chunk["choices"][0].get("delta") or {}
+            if PROVIDER == "deepseek":
+                delta = chunk["choices"][0].get("delta") or {}
 
-            # --- Answer text ----------------------------------------------
-            # `delta.content` is a fragment: we store it and pass it to the
-            # callback (if present) for the typewriter effect.
-            if delta.get("content"):
-                content_parts.append(delta["content"])
-                if on_content:
-                    on_content(delta["content"])
+                # --- Answer text ------------------------------------------
+                # `delta.content` is a fragment: we store it and pass it to
+                # the callback (if present) for the typewriter effect.
+                if delta.get("content"):
+                    content_parts.append(delta["content"])
+                    if on_content:
+                        on_content(delta["content"])
 
-            # --- Chain-of-thought (thinking mode only) --------------------
-            if delta.get("reasoning_content"):
-                reasoning_parts.append(delta["reasoning_content"])
-                if on_reasoning:
-                    on_reasoning(delta["reasoning_content"])
+                # --- Chain-of-thought (thinking mode only) ----------------
+                reasoning_frag = delta.get("reasoning_content") or delta.get("reasoning")
+                if reasoning_frag:
+                    reasoning_parts.append(reasoning_frag)
+                    if on_reasoning:
+                        on_reasoning(reasoning_frag)
 
-            # --- Tool calls -----------------------------------------------
-            # A tool call arrives in fragments: the first chunk carries `id` and
-            # `function.name`, the following ones pieces of `arguments`. We merge
-            # them by `index` so multiple calls stay separate.
-            for tc in delta.get("tool_calls") or []:
-                idx = tc.get("index", 0)
-                entry = tool_calls.setdefault(
-                    idx,
-                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-                )
-                if tc.get("id"):
-                    entry["id"] = tc["id"]
-                if tc.get("type"):
-                    entry["type"] = tc["type"]
-                fn = tc.get("function") or {}
-                if fn.get("name"):
-                    entry["function"]["name"] += fn["name"]
-                if fn.get("arguments"):
-                    entry["function"]["arguments"] += fn["arguments"]
+                # --- Tool calls -------------------------------------------
+                # A tool call arrives in fragments: the first chunk carries
+                # `id` and `function.name`, the following ones pieces of
+                # `arguments`. We merge them by `index` so multiple calls stay
+                # separate.
+                for tc in delta.get("tool_calls") or []:
+                    idx = tc.get("index", 0)
+                    entry = tool_calls.setdefault(
+                        idx,
+                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                    )
+                    if tc.get("id"):
+                        entry["id"] = tc["id"]
+                    if tc.get("type"):
+                        entry["type"] = tc["type"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        entry["function"]["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        entry["function"]["arguments"] += fn["arguments"]
 
-            # --- End-of-stream reason ------------------------------------
-            # The FINAL chunk carries finish_reason: "stop" = normal end,
-            # "length" = the output hit the max-token limit and was TRUNCATED
-            # (typical with reasoning=max, where the chain-of-thought can eat
-            # the whole output budget before the answer starts). We keep it so
-            # the caller can warn the user instead of ending silently.
-            if chunk["choices"][0].get("finish_reason"):
-                finish_reason = chunk["choices"][0]["finish_reason"]
+                # --- End-of-stream reason --------------------------------
+                # The FINAL chunk carries finish_reason: "stop" = normal end,
+                # "length" = the output hit the max-token limit and was
+                # TRUNCATED (typical with reasoning=max, where the
+                # chain-of-thought can eat the whole output budget before the
+                # answer starts). We keep it so the caller can warn the user
+                # instead of ending silently.
+                if chunk["choices"][0].get("finish_reason"):
+                    finish_reason = chunk["choices"][0]["finish_reason"]
+            else:
+                msg = chunk.get("message") or {}
+
+                # --- Answer text ------------------------------------------
+                if msg.get("content"):
+                    content_parts.append(msg["content"])
+                    if on_content:
+                        on_content(msg["content"])
+
+                # --- Chain-of-thought -------------------------------------
+                # Ollama streams the CoT in `message.thinking` (one fragment
+                # per token).
+                if msg.get("thinking"):
+                    reasoning_parts.append(msg["thinking"])
+                    if on_reasoning:
+                        on_reasoning(msg["thinking"])
+
+                # --- Tool calls -------------------------------------------
+                # Ollama sends each tool call as {id, function: {index, name,
+                # arguments}}. `arguments` is already a decoded OBJECT (not a
+                # JSON string), so we re-encode it to keep the OpenAI contract
+                # used by the caller.
+                for tc in msg.get("tool_calls") or []:
+                    fn = tc.get("function") or {}
+                    idx = fn.get("index", 0)
+                    entry = tool_calls.setdefault(
+                        idx,
+                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                    )
+                    if tc.get("id"):
+                        entry["id"] = tc["id"]
+                    if fn.get("name"):
+                        entry["function"]["name"] += fn["name"]
+                    args = fn.get("arguments")
+                    if args is not None:
+                        if isinstance(args, str):
+                            entry["function"]["arguments"] += args
+                        else:
+                            entry["function"]["arguments"] += json.dumps(args, ensure_ascii=False)
+
+                # --- End-of-stream reason --------------------------------
+                # The chunk with `done: true` carries `done_reason`.
+                if chunk.get("done"):
+                    finish_reason = chunk.get("done_reason") or "stop"
 
     # Reassemble the fragments into the SAME shape the non-streaming API would
     # return (`choices[0].message`), so the rest of the loop doesn't change.
@@ -463,7 +543,7 @@ def _chat(messages: list, tools: list, on_content=None, on_reasoning=None) -> di
     # extra fields there could be rejected. The caller reads it from here only.
     # For the same reason, reasoning_content is stripped below: it's only
     # needed for live display (the on_reasoning callback already rendered it),
-    # and DeepSeek's docs recommend NOT sending it back in history (at
+    # and the provider docs recommend NOT sending it back in history (at
     # reasoning=max one chain-of-thought can be tens of thousands of tokens).
     message = {
         "role": "assistant",
@@ -476,9 +556,9 @@ def _chat(messages: list, tools: list, on_content=None, on_reasoning=None) -> di
 
     # Strip the chain-of-thought before the message can reach history: it's
     # only needed for live display (the on_reasoning callback already rendered
-    # it), and DeepSeek's docs recommend NOT sending reasoning_content back in
-    # history (at reasoning=max one chain-of-thought can be tens of thousands
-    # of tokens).
+    # it), and the provider docs recommend NOT sending reasoning_content back
+    # in history (at reasoning=max one chain-of-thought can be tens of
+    # thousands of tokens).
     message.pop("reasoning_content", None)
 
     return message, finish_reason
