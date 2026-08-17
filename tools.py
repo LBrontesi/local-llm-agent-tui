@@ -66,7 +66,7 @@ class ShellProposal:
 
     Same pattern as EditProposal: `run_shell` does NOT execute anything, it
     only returns these two pieces of data. It is the harness
-    (agent_ds_tui.py) that shows the command to the user and, ONLY after the
+    (agent_qwen.py) that shows the command to the user and, ONLY after the
     "y" confirmation, calls `execute_shell`.
     """
 
@@ -359,7 +359,7 @@ def write_file(path: str, content: str) -> EditProposal | str:
         return error
 
     # Build the proposal WITHOUT writing: old_content="" tells agent.py to
-    # show the full content as a "new file" diff in the confirmation modal.
+    # show the full content as a "new file" diff in the terminal confirmation.
     # The file is written only after the user confirms with "y".
     return EditProposal(
         path=str(file_path),

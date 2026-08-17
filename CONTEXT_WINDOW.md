@@ -222,9 +222,9 @@ feature-level solution for long sessions.
 ## 4. Testing notes
 
 - The existing suite (`tests/`) monkeypatches `tools.EDIT_ROOT`; the new logic
-  lives in `agent_ds_tui.py`, which is currently untested. Extract
+  lives in `agent_qwen.py`, which is currently untested. Extract
   `_trim_history` (and the summarization trigger) into pure, importable
-  functions so they can be unit-tested without the TUI.
+  functions so they can be unit-tested without starting the CLI.
 - Test cases:
   - history trims to budget;
   - system message never dropped; **system-message exemption also applies to
@@ -251,7 +251,7 @@ feature-level solution for long sessions.
   globals `_FUNCTIONS`/`TOOLS`/`available_functions`/`prompt_tools` and the
   dead `calculate_total` tool (superseded by `calculate`). *(update the date)*
 - **2025-XX-XX** — Branding: dropped the stale Ollama/Qwen references across
-  `tools.py`/`tool.py`/`search.py`/`agent_ds_tui.py`;
+  `tools.py`/`tool.py`/`search.py`/`agent_qwen.py`;
   `Tool.to_ollama_schema()` renamed to `Tool.to_schema()`. *(update the date)*
 - **2025-XX-XX** — `list_files` rewritten: lists files AND directories (dirs
   marked with '/'), sorted, with `recursive`/`max_results` options and

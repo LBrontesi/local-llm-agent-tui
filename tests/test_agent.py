@@ -1,15 +1,13 @@
-"""Unit tests for pure helpers in agent_ds_tui.py (no screen needed).
+"""Unit tests for pure helpers in agent_qwen.py.
 
-Covers the diff renderer with line numbers, the modal's badge/stats builder
-(the modals themselves are Textual screens and are covered by manual QA), and
-the streaming chat call (_chat) exercised against a fake httpx stream — in
-particular that reasoning_content never leaks into the returned message
-(CONTEXT_WINDOW.md 2.1).
+Covers the diff renderer with line numbers and the streaming chat call (_chat)
+exercised against a fake httpx stream — in particular that reasoning_content
+never leaks into the returned message (CONTEXT_WINDOW.md 2.1).
 """
 
 from rich.text import Text
 
-import agent_ds_tui
+import agent_qwen
 from tools import EditProposal
 
 
@@ -18,7 +16,7 @@ class TestRenderDiff:
 
     def test_new_file_counts_all_lines_as_added(self):
         prop = EditProposal(path="/sandbox/new.txt", old_content="", new_content="a\nb\n")
-        text, added, removed = agent_ds_tui._render_diff(prop)
+        text, added, removed = agent_qwen._render_diff(prop)
         assert added == 2
         assert removed == 0
         # Line numbers start at 1 in the new file.
@@ -31,7 +29,7 @@ class TestRenderDiff:
             old_content="one\ntwo\nthree\n",
             new_content="one\nTWO\nthree\n",
         )
-        text, added, removed = agent_ds_tui._render_diff(prop)
+        text, added, removed = agent_qwen._render_diff(prop)
         assert added == 1
         assert removed == 1
         # The replaced line is line 2 in BOTH old and new file (the context
@@ -43,7 +41,7 @@ class TestRenderDiff:
         old_content = "".join(f"a{i}\n" for i in range(10))
         new_content = "".join((f"a{i}\n" if i not in (2, 7) else f"CHANGED{i}\n") for i in range(10))
         prop = EditProposal(path="/sandbox/f.txt", old_content=old_content, new_content=new_content)
-        text, added, removed = agent_ds_tui._render_diff(prop)
+        text, added, removed = agent_qwen._render_diff(prop)
         assert added == 2
         assert removed == 2
         assert "   3 -a2" in text and "   3 +CHANGED2" in text
@@ -52,7 +50,7 @@ class TestRenderDiff:
     def test_brackets_in_content_are_escaped(self):
         # A literal "[" in file content must never be parsed as Rich markup.
         prop = EditProposal(path="/sandbox/f.txt", old_content="a[b\n", new_content="a[b\nc]\n")
-        text, added, removed = agent_ds_tui._render_diff(prop)
+        text, added, removed = agent_qwen._render_diff(prop)
         assert added == 1
         # The whole output must be valid Rich markup (would raise MarkupError).
         Text.from_markup(text)
@@ -64,7 +62,7 @@ class TestFunctionToSchema:
     def test_read_file_advertises_optional_integer_range(self):
         from tools import read_file
 
-        schema = agent_ds_tui._function_to_schema(read_file)
+        schema = agent_qwen._function_to_schema(read_file)
         params = schema["function"]["parameters"]
         props = params["properties"]
         # Optional params (defaults) must not be required...
@@ -75,39 +73,9 @@ class TestFunctionToSchema:
 
 
 class TestCommands:
-    def test_thinking_toggle_is_the_only_thinking_command(self):
-        commands = {command for command, _ in agent_ds_tui.COMMANDS}
-        assert commands == {"/think", "/code", "/plan", "/exit", "/new"}
-
-
-class TestConfirmModalBadge:
-    """ConfirmModal._badge_and_stats: badge + stats line per proposal kind."""
-
-    def _modal(self, proposal, action="edit_file"):
-        return agent_ds_tui.ConfirmModal(proposal, action, on_answer=None)
-
-    def test_edit_badge_and_delta(self):
-        modal = self._modal(
-            EditProposal(path="/s/f.txt", old_content="x\n", new_content="y\nx\n")
-        )
-        badge, stats = modal._badge_and_stats(added=1, removed=1)
-        assert "EDIT" in badge
-        assert "+1" in stats and "-1" in stats
-        assert "B ->" in stats
-
-    def test_new_file_badge(self):
-        modal = self._modal(EditProposal(path="/s/new.txt", old_content="", new_content="hi\n"))
-        badge, stats = modal._badge_and_stats(added=1, removed=0)
-        assert "NEW FILE" in badge
-        assert "new file" in stats
-
-    def test_copy_badge_even_with_empty_old_content(self):
-        # copy_file proposals also have old_content == "": the tool name must
-        # win over new-file detection, or copies would be mislabeled.
-        modal = self._modal(EditProposal(path="/s/copy.txt", old_content="", new_content="bytes"), action="copy_file")
-        badge, stats = modal._badge_and_stats(added=0, removed=0)
-        assert "COPY" in badge
-        assert "sandbox" in stats
+    def test_command_list_includes_debug_toggle(self):
+        commands = {command for command, _ in agent_qwen.COMMANDS}
+        assert commands == {"/think", "/debug", "/code", "/plan", "/exit", "/new"}
 
 
 class TestChatThinking:
@@ -144,13 +112,13 @@ class TestChatThinking:
 
         fake_httpx = types.ModuleType("fake_httpx")
         fake_httpx.stream = FakeStream
-        monkeypatch.setattr(agent_ds_tui, "httpx", fake_httpx)
+        monkeypatch.setattr(agent_qwen, "httpx", fake_httpx)
         return captured
 
     def test_message_has_no_reasoning_content(self, monkeypatch):
         captured = self._patch_httpx(monkeypatch)
 
-        message, finish_reason = agent_ds_tui._chat(
+        message, finish_reason = agent_qwen._chat(
             [{"role": "user", "content": "hi"}],
             [],
             on_content=lambda _: None,
@@ -168,7 +136,7 @@ class TestChatThinking:
         self._patch_httpx(monkeypatch)
         reasoning_fragments = []
 
-        agent_ds_tui._chat(
+        agent_qwen._chat(
             [{"role": "user", "content": "hi"}],
             [],
             on_reasoning=reasoning_fragments.append,
@@ -178,9 +146,9 @@ class TestChatThinking:
 
     def test_thinking_toggle_is_sent_to_ollama(self, monkeypatch):
         captured = self._patch_httpx(monkeypatch)
-        monkeypatch.setattr(agent_ds_tui, "THINKING_ENABLED", True)
+        monkeypatch.setattr(agent_qwen, "THINKING_ENABLED", True)
 
-        agent_ds_tui._chat([{"role": "user", "content": "hi"}], [])
+        agent_qwen._chat([{"role": "user", "content": "hi"}], [])
 
         assert captured["body"]["think"] is True
 
@@ -191,7 +159,7 @@ class TestChatOllamaNative:
     Ollama's /api/chat streams bare JSON objects (no "data:" prefix), the CoT
     in `message.thinking`, tool-call arguments as decoded OBJECTS, and the
     end-of-stream flag as `done` + `done_reason`. The returned message must
-    still use the OpenAI shape so the rest of the TUI doesn't change.
+    still use the OpenAI shape so the rest of the agent loop doesn't change.
     """
 
     _EVENTS = [
@@ -223,13 +191,13 @@ class TestChatOllamaNative:
 
         fake_httpx = types.ModuleType("fake_httpx")
         fake_httpx.stream = FakeStream
-        monkeypatch.setattr(agent_ds_tui, "httpx", fake_httpx)
+        monkeypatch.setattr(agent_qwen, "httpx", fake_httpx)
 
     def test_native_stream_parsed_to_openai_shape(self, monkeypatch):
         self._patch_httpx(monkeypatch)
         reasoning = []
 
-        message, finish_reason = agent_ds_tui._chat(
+        message, finish_reason = agent_qwen._chat(
             [{"role": "user", "content": "hi"}],
             [],
             on_reasoning=reasoning.append,
@@ -273,7 +241,7 @@ class TestChatOllamaNative:
 
         fake_httpx = types.ModuleType("fake_httpx")
         fake_httpx.stream = FakeStream
-        monkeypatch.setattr(agent_ds_tui, "httpx", fake_httpx)
+        monkeypatch.setattr(agent_qwen, "httpx", fake_httpx)
 
         history = [
             {"role": "user", "content": "list files"},
@@ -289,10 +257,10 @@ class TestChatOllamaNative:
                     },
                 }],
             },
-            {"role": "tool", "tool_call_id": "c1", "content": "agent_ds_tui.py"},
+            {"role": "tool", "tool_call_id": "c1", "content": "agent_qwen.py"},
         ]
 
-        agent_ds_tui._chat(history, [])
+        agent_qwen._chat(history, [])
 
         sent_call = captured["body"]["messages"][1]["tool_calls"][0]
         assert sent_call["function"]["arguments"] == {"path": "."}
@@ -301,19 +269,84 @@ class TestChatOllamaNative:
         assert history[1]["tool_calls"][0]["function"]["arguments"] == '{"path": "."}'
 
 
+class TestChatTrace:
+    """_chat trace callbacks expose the provider request and stream summary."""
+
+    def test_trace_contains_request_chunks_and_assembled_response(self, monkeypatch):
+        import types
+
+        events = []
+
+        class FakeResponse:
+            status_code = 200
+            headers = {"content-type": "application/x-ndjson"}
+
+            def raise_for_status(self):
+                return None
+
+            def iter_lines(self):
+                yield '{"message":{"role":"assistant","content":"Hi","thinking":"Plan first. "},"done":false}'
+                yield '{"message":{"role":"assistant","content":"!"},"done":true,"done_reason":"stop"}'
+
+        class FakeStream:
+            def __init__(self, *args, **kwargs):
+                self.body = kwargs["json"]
+
+            def __enter__(self):
+                return FakeResponse()
+
+            def __exit__(self, *exc):
+                return False
+
+        fake_httpx = types.ModuleType("fake_httpx")
+        fake_httpx.stream = FakeStream
+        monkeypatch.setattr(agent_qwen, "httpx", fake_httpx)
+
+        message, finish_reason = agent_qwen._chat(
+            [{"role": "user", "content": "show [this]"}],
+            [{"type": "function", "function": {"name": "read_file"}}],
+            on_trace=lambda event, payload: events.append((event, payload)),
+        )
+
+        assert message["content"] == "Hi!"
+        assert finish_reason == "stop"
+        assert [event for event, _ in events] == [
+            "model_request",
+            "http_response",
+            "model_response_stream_summary",
+            "model_response_complete",
+        ]
+        request = events[0][1]
+        assert request["body"]["messages"] == [{"role": "user", "content": "show [this]"}]
+        assert request["body"]["tools"] == {
+            "hidden": True,
+            "count": 1,
+            "names": ["read_file"],
+        }
+        assert events[2][1]["chunk_count"] == 2
+        assert events[2][1]["bytes"] > 0
+        assert events[2][1]["parse_error_count"] == 0
+        assert events[-1][1]["thinking"] == "Plan first. "
+        assert events[-1][1] == {
+            "message": message,
+            "thinking": "Plan first. ",
+            "finish_reason": "stop",
+        }
+
+
 class TestBuildEditorInput:
     """_build_editor_input: editor's first input with/without a user request."""
 
     def test_plan_only(self):
-        result = agent_ds_tui._build_editor_input("Step 1\nStep 2")
+        result = agent_qwen._build_editor_input("Step 1\nStep 2")
         assert result == "Plan:\nStep 1\nStep 2"
 
     def test_plan_with_user_request(self):
-        result = agent_ds_tui._build_editor_input("Step 1\nStep 2", "implement 6")
+        result = agent_qwen._build_editor_input("Step 1\nStep 2", "implement 6")
         # The user's message comes FIRST so the editor sees the original
         # instruction before the plan it must follow.
         assert result == "User request:\nimplement 6\n\nPlan:\nStep 1\nStep 2"
 
     def test_empty_user_request_is_ignored(self):
-        result = agent_ds_tui._build_editor_input("Step 1", "")
+        result = agent_qwen._build_editor_input("Step 1", "")
         assert result == "Plan:\nStep 1"

@@ -1,24 +1,22 @@
-# qwen-agent-tui
+# qwen-agent-cli
 
-A local AI agent with a **Textual TUI** built on **Ollama** and
+A local AI agent with a simple **terminal interface** built on **Ollama** and
 `qwen3.5:9b` Q4_K_M. The model gets a set of file/shell tools (each edit or
 shell command is confirmed by you before it runs), streams its answer live, and
-can run in a
-multi-agent loop (planner → editor → reviewer) for code changes.
+can run in a multi-agent loop (planner → editor → reviewer) for code changes.
 
 ## Features
 
-- Streaming typewriter answer with live token/s readout in the header
-- Chain-of-thought shown dimmed when thinking is on (`/think` toggles it)
-- Tool-call logs in cyan
-- Colored `diff` + `[y/N]` confirmation modal before any file change
+- Streaming answer with optional reasoning output (`/think` toggles it)
+- Tool-call logs and plain terminal diffs
+- `[y/N]` confirmation before any file change
 - Shell commands are proposed, never executed until you press `y`
 - Sandbox: `edit_file`/`copy_file` can only write inside the project root
 - `/code` multi-agent mode: planner → editor → reviewer (with revision rounds)
 - `/plan` plan mode: the planner produces a plan; in code mode your next
   message executes it (planner skipped)
-- Slash-command dropdown with live filtering (`/think`, `/code`, `/plan`,
-  `/new`, `/exit`)
+- Plain terminal prompts for slash commands (`/think`, `/code`, `/plan`, `/new`,
+  `/exit`)
 
 ## Requirements
 
@@ -49,7 +47,7 @@ uv sync   # runtime deps + dev group (pytest) — all installed by default
 ## Usage
 
 ```bash
-uv run python agent_ds_tui.py
+uv run python agent_qwen.py
 ```
 
 Optional environment variables:
@@ -57,12 +55,14 @@ Optional environment variables:
 | Variable          | Default                  | Purpose                        |
 | ----------------- | ------------------------ | ------------------------------ |
 | `AGENT_EDIT_ROOT` | the working directory    | Sandbox root for file writes   |
+| `AGENT_DEBUG`     | off                      | Start with the full model trace enabled |
 
 ### Slash commands
 
 | Command       | Description                                          |
 | ------------- | ---------------------------------------------------- |
 | `/think`      | Toggle Qwen thinking mode on or off                    |
+| `/debug`      | Toggle the full model request/response trace         |
 | `/code`       | Toggle the planner → editor → reviewer loop          |
 | `/code on`    | Turn code mode on; a plan saved by plan mode is executed by your next message |
 | `/plan`       | Toggle plan mode (planner only, stops after the plan) |
@@ -70,6 +70,23 @@ Optional environment variables:
 | `/exit`       | Quit the application                                 |
 
 `/plan` and `/code` are mutually exclusive: turning one on turns the other off.
+
+### Model trace debugging
+
+Use `/debug` before sending a message, or start the app with tracing already
+enabled:
+
+```bash
+AGENT_DEBUG=1 uv run python agent_qwen.py
+```
+
+The trace is printed in the terminal as plain text. For every model call
+it shows the normalized request body (system prompt, conversation history,
+model options, and a compact tool name/count summary), HTTP response metadata,
+an Ollama stream summary, the assembled response and reasoning, tool arguments
+and results, confirmation decisions, and multi-agent handoffs. Individual
+response chunks and verbose tool schemas are not rendered, so the terminal stays
+readable. Use `/think` to make Ollama generate reasoning text.
 
 ### Tools available to the model
 
@@ -98,7 +115,7 @@ system prompt, tool set and history:
 1. **planner** — analyzes the request. If no code change is needed it answers
    directly; otherwise it produces a step-by-step plan.
 2. **editor** — implements the plan with `edit_file`/`write_file`/`copy_file`/
-   `run_shell` (every change still confirmed by you via modal).
+   `run_shell` (every change still confirmed by you at the terminal prompt).
 3. **reviewer** — reads the changes, compares them with the plan and runs the
    tests. It ends with `APPROVED` or `REVISIONS_NEEDED`; feedback loops back
    to the editor (up to 2 revision rounds).
@@ -111,12 +128,12 @@ editor (the planner is skipped), with your message prepended as an instruction
 ## Safety model
 
 - `edit_file`, `write_file` and `copy_file` **never write**: they return an
-  `EditProposal` shown as a colored diff in a modal. The file is written only
+  `EditProposal` shown as a colored terminal diff. The file is written only
   after `y`. (`write_file` additionally refuses to touch existing files —
   modifying an existing file requires `edit_file`, which forces a read first.)
 - All paths are resolved **before** the sandbox check; `..` cannot escape
   `EDIT_ROOT`.
-- `run_shell` never executes: it returns a `ShellProposal` shown in a modal.
+- `run_shell` never executes: it returns a `ShellProposal` shown at the prompt.
   Execution happens only after confirmation.
 - `calculate` parses the expression with `ast` and accepts only a strict
   whitelist of node types; `eval` runs with empty `__builtins__`.
@@ -127,7 +144,7 @@ editor (the planner is skipped), with your message prepended as an instruction
 ## Project layout
 
 ```
-agent_ds_tui.py     Main application: Textual TUI + agent loop (self-contained)
+agent_qwen.py       Main application: Qwen agent and terminal CLI
 tool.py             Shared Tool / ToolResult dataclasses
 tools.py            The tools the model can call (file ops, shell, math, notes, skills)
 search.py           DuckDuckGo search tool (HTML parser, no API key)

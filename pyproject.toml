@@ -23,13 +23,13 @@
 # Any modern Python toolchain can read it; no tool-specific wrapper needed.
 [project]
 # Project name. uv uses it to name the .venv folder.
-name = "qwen-agent-tui"
+name = "qwen-agent-cli"
 
 # Version of the project itself (SemVer). Only matters if you publish.
 version = "0.1.0"
 
 # Short description shown by `uv tree`/`uv show` and used in metadata.
-description = "A local Qwen agent with a Textual TUI"
+description = "A local Qwen coding agent with a terminal interface"
 
 # License identifier (SPDX format, matches your LICENSE file).
 license = "MIT"
@@ -68,7 +68,6 @@ requires-python = ">=3.12"
 dependencies = [
     "httpx>=0.27",    # HTTP client (Ollama + DuckDuckGo search)
     "rich>=13.7",     # terminal formatting (colors, tables, diffs)
-    "textual>=0.60",  # the TUI framework that powers agent_ds_tui.py
 ]
 
 # ----------------------------------------------------------------------------
@@ -94,7 +93,7 @@ dev = [
 # and everything lives in ONE config file.
 [tool.pytest.ini_options]
 # Ensure the repo root is on sys.path so `tests/` can import `tools`,
-# `tool`, `search`, and `agent_ds_tui`. Same as old pytest.ini's
+# `tool`, `search`, and `agent_qwen`. Same as old pytest.ini's
 # `pythonpath = .` (we keep "tests" explicit so each folder is importable).
 pythonpath = [".", "tests"]
 # Only collect tests inside the tests/ directory.
@@ -107,7 +106,7 @@ addopts = "-q"
 # ----------------------------------------------------------------------------
 # A [build-system] table tells tools "this is a package that can be built
 # and published" (like Poetry's poetry-core or setuptools). This project is
-# just a folder of scripts you run directly (agent_ds_tui.py) — NOT something
+# just a folder of scripts you run directly (agent_qwen.py) — NOT something
 # published to PyPI. Without [build-system], uv treats the project as
 # "virtual" (non-package) and only manages its dependencies + environment.
 # In Poetry we had to opt out explicitly with `package-mode = false`;
